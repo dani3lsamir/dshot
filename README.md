@@ -49,6 +49,10 @@ Keep `dshot.exe` in a fixed folder (for example `%LOCALAPPDATA%\dshot`), then ri
 
 ## Linux
 
+<p><img src="linux/dshot/assets/dshot.png" width="64" alt="dshot icon"> <img src="linux/dshot/assets/dshot-light.png" width="64" alt="dshot icon for dark panels"></p>
+
+**Linux Mint (Cinnamon) is supported:** use the same `dshot-linux.tar.gz`. The installer adds dshot to the Mint menu with its icon, shows it in the Cinnamon panel tray (with the light variant above, made for dark panels) and binds Print Screen right away. If you installed an earlier version, run `./install.sh` again to update the app and its icon.
+
 Works on CachyOS/Arch and Linux Mint/Ubuntu (other distributions with Python 3, PySide6 and Tesseract should work too), on X11 and Wayland (KDE Plasma, Cinnamon, GNOME).
 
 ```sh

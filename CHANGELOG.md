@@ -4,6 +4,12 @@ Notas de cada versión publicada. El workflow de release toma la sección del ta
 correspondiente (por ejemplo `## v0.9.0`) y la usa como cuerpo del release en GitHub,
 añadiéndole las instrucciones de descarga.
 
+## Sin publicar
+
+**Ícono**
+- El ícono conserva su forma pero ahora usa una paleta **morada** (degradado violeta en los corchetes y barra central morado oscuro). La variante clara para paneles oscuros (barra de tareas de Windows oscura, panel de Cinnamon/KDE) usa tonos lavanda. Se actualizó en Windows (`dshot.ico`, `dshot-light.ico`), Linux y el README.
+- En Linux Mint (Cinnamon), volver a ejecutar `./install.sh` reemplaza el ícono del menú y de la bandeja.
+
 ## v0.9.0
 
 **Captura multi-monitor (Windows)**
