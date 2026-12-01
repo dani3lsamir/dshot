@@ -4,7 +4,7 @@ Notas de cada versión publicada. El workflow de release toma la sección del ta
 correspondiente (por ejemplo `## v0.9.0`) y la usa como cuerpo del release en GitHub,
 añadiéndole las instrucciones de descarga.
 
-## Sin publicar
+## v0.9.1
 
 **Ícono**
 - El ícono conserva su forma pero ahora usa una paleta **morada** (degradado violeta en los corchetes y barra central morado oscuro). La variante clara para paneles oscuros (barra de tareas de Windows oscura, panel de Cinnamon/KDE) usa tonos lavanda. Se actualizó en Windows (`dshot.ico`, `dshot-light.ico`), Linux y el README.

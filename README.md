@@ -104,11 +104,11 @@ cd linux && QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests
 
 ### GitHub Actions
 
-**Actions > Build dshot > Run workflow** builds the Windows exe, tests and packages the Linux app, and uploads both as artifacts. Enter a **release_tag** such as `v0.9.0` to also publish a release with both files. Pushing a `v*` tag does the same.
+**Actions > Build dshot > Run workflow** builds the Windows exe, tests and packages the Linux app, and uploads both as artifacts. Enter a **release_tag** such as `v0.9.1` to also publish a release with both files. Pushing a `v*` tag does the same.
 
 ## Status
 
-As of November 2026 (v0.9.0): the Windows build compiles on GitHub's Windows runners and is being tested by hand. The Linux app passes automated tests on every build (capture, copy, OCR in English and Spanish on X11, and the Wayland portal protocol), but has not yet been tried on a real KDE or Cinnamon desktop. Known limits: every monitor is captured on both systems, but a selection stays within one monitor; multi-monitor capture on Windows compiles and is still to be confirmed by hand on a multi-monitor PC; on Linux, mixed per-monitor scaling on Wayland may be slightly off. Windows OCR can fail on protected content or without the language packs.
+As of December 2026 (v0.9.1): the Windows build compiles on GitHub's Windows runners and is being tested by hand. The Linux app passes automated tests on every build (capture, copy, OCR in English and Spanish on X11, and the Wayland portal protocol) and has been installed on a real Linux Mint Cinnamon desktop, where capture with Print Screen and Ctrl+Alt+S works; it has not yet been tried on a real KDE desktop. Known limits: every monitor is captured on both systems, but a selection stays within one monitor; multi-monitor capture on Windows compiles and is still to be confirmed by hand on a multi-monitor PC; on Linux, mixed per-monitor scaling on Wayland may be slightly off. Windows OCR can fail on protected content or without the language packs.
 
 ## Third-party code
 
