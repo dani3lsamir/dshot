@@ -10,6 +10,9 @@ añadiéndole las instrucciones de descarga.
 - El ícono conserva su forma pero ahora usa una paleta **morada** (degradado violeta en los corchetes y barra central morado oscuro). La variante clara para paneles oscuros (barra de tareas de Windows oscura, panel de Cinnamon/KDE) usa tonos lavanda. Se actualizó en Windows (`dshot.ico`, `dshot-light.ico`), Linux y el README.
 - En Linux Mint (Cinnamon), volver a ejecutar `./install.sh` reemplaza el ícono del menú y de la bandeja.
 
+**Atajo Ctrl+Alt+S (Linux)**
+- Igual que en Windows, el instalador asigna **Ctrl+Alt+S** a la captura en Cinnamon (Mint) y KDE Plasma, aunque no aceptes reemplazar Impr Pant. Al desinstalar se quita el atajo.
+
 ## v0.9.0
 
 **Captura multi-monitor (Windows)**

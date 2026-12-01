@@ -127,57 +127,71 @@ X-GNOME-Autostart-enabled=true
 EOF
 fi
 
-# ----- Print Screen -----
+# ----- Shortcuts: Ctrl+Alt+S always (as on Windows), Print Screen if accepted -----
+# $1 = 1 to also take Print Screen from the desktop's screenshot tool.
 bind_cinnamon() {
+  local with_print="$1"
   local schema=org.cinnamon.desktop.keybindings
   local path=/org/cinnamon/desktop/keybindings/custom-keybindings/dshot/
   gsettings list-schemas 2>/dev/null | grep -qx "$schema" || return 1
-  # Remember Cinnamon's own screenshot key once, so a reinstall never overwrites the original.
-  [ -f "$PREFIX/cinnamon-screenshot-binding.bak" ] ||
-    gsettings get $schema.media-keys screenshot > "$PREFIX/cinnamon-screenshot-binding.bak" || return 1
+  local keys="['<Primary><Alt>s']"
+  if [ "$with_print" = 1 ]; then
+    keys="['Print', '<Primary><Alt>s']"
+    # Remember Cinnamon's own screenshot key once, so a reinstall never overwrites the original.
+    [ -f "$PREFIX/cinnamon-screenshot-binding.bak" ] ||
+      gsettings get $schema.media-keys screenshot > "$PREFIX/cinnamon-screenshot-binding.bak" || return 1
+  fi
   gsettings set "$schema.custom-keybinding:$path" name 'dshot' || return 1
   gsettings set "$schema.custom-keybinding:$path" command "$LAUNCHER --capture" || return 1
-  gsettings set "$schema.custom-keybinding:$path" binding "['Print']" || return 1
+  gsettings set "$schema.custom-keybinding:$path" binding "$keys" || return 1
   local list
   list="$(gsettings get $schema custom-list)" || return 1
   list="$("$PY" -c 'import ast,sys; v=sys.argv[1].replace("@as ",""); l=ast.literal_eval(v); l+=[] if "dshot" in l else ["dshot"]; print(l)' "$list")" || return 1
   gsettings set $schema custom-list "$list" || return 1
-  gsettings set $schema.media-keys screenshot "@as []" || return 1  # Free Print (uninstall.sh restores it).
-  echo "Print Screen now opens dshot."
+  if [ "$with_print" = 1 ]; then
+    gsettings set $schema.media-keys screenshot "@as []" || return 1  # Free Print (uninstall.sh restores it).
+    echo "Print Screen and Ctrl+Alt+S now open dshot."
+  else
+    echo "Ctrl+Alt+S now opens dshot."
+  fi
 }
 
 bind_kde() {
-  local kw kr
+  local with_print="$1" kw kr
   kw="$(command -v kwriteconfig6 || command -v kwriteconfig5 || true)"
   kr="$(command -v kreadconfig6 || command -v kreadconfig5 || true)"
   [ -n "$kw" ] && [ -n "$kr" ] || return 1
-  # Remember Spectacle's key once (empty means "default"), so uninstall.sh can put it back.
-  [ -f "$PREFIX/kde-spectacle-binding.bak" ] ||
-    "$kr" --file kglobalshortcutsrc --group services --group org.kde.spectacle.desktop --key _launch \
-      > "$PREFIX/kde-spectacle-binding.bak" || return 1
-  "$kw" --file kglobalshortcutsrc --group services --group dshot.desktop --key Capture "Print" || return 1
-  "$kw" --file kglobalshortcutsrc --group services --group org.kde.spectacle.desktop --key _launch "none" || return 1
-  echo "Print Screen is set to dshot; it takes effect after you log out and back in."
+  if [ "$with_print" = 1 ]; then
+    # Remember Spectacle's key once (empty means "default"), so uninstall.sh can put it back.
+    [ -f "$PREFIX/kde-spectacle-binding.bak" ] ||
+      "$kr" --file kglobalshortcutsrc --group services --group org.kde.spectacle.desktop --key _launch \
+        > "$PREFIX/kde-spectacle-binding.bak" || return 1
+    # Several keys for one action are separated by a tab in kglobalshortcutsrc.
+    "$kw" --file kglobalshortcutsrc --group services --group dshot.desktop --key Capture "$(printf 'Print\tCtrl+Alt+S')" || return 1
+    "$kw" --file kglobalshortcutsrc --group services --group org.kde.spectacle.desktop --key _launch "none" || return 1
+    echo "Print Screen and Ctrl+Alt+S are set to dshot; they take effect after you log out and back in."
+  else
+    "$kw" --file kglobalshortcutsrc --group services --group dshot.desktop --key Capture "Ctrl+Alt+S" || return 1
+    echo "Ctrl+Alt+S is set to dshot; it takes effect after you log out and back in."
+  fi
 }
 
 print_manual_binding() {
   cat <<EOF
-To use Print Screen, add a custom shortcut in your desktop's keyboard settings:
+To capture with a key, add a custom shortcut in your desktop's keyboard settings:
   command:  $LAUNCHER --capture
-  key:      Print   (remove Print from the built-in screenshot tool first)
+  keys:     Ctrl+Alt+S and/or Print   (remove Print from the built-in screenshot tool first)
 EOF
 }
 
 DESKTOP="${XDG_CURRENT_DESKTOP:-}"
-if ask "Use the Print Screen key for dshot (replaces the desktop's screenshot key)?" y; then
-  case "$DESKTOP" in
-    *Cinnamon*|*CINNAMON*) bind_cinnamon || print_manual_binding ;;
-    *KDE*) bind_kde || print_manual_binding ;;
-    *) print_manual_binding ;;
-  esac
-else
-  print_manual_binding
-fi
+WITH_PRINT=0
+ask "Use the Print Screen key for dshot (replaces the desktop's screenshot key)? Ctrl+Alt+S is set either way." y && WITH_PRINT=1
+case "$DESKTOP" in
+  *Cinnamon*|*CINNAMON*) bind_cinnamon "$WITH_PRINT" || print_manual_binding ;;
+  *KDE*) bind_kde "$WITH_PRINT" || print_manual_binding ;;
+  *) print_manual_binding ;;
+esac
 
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
@@ -186,5 +200,5 @@ esac
 
 say "Starting dshot"
 nohup "$LAUNCHER" >/dev/null 2>&1 &
-echo "Done. Left-click the dshot tray icon or press Print Screen to capture."
+echo "Done. Left-click the dshot tray icon or press Ctrl+Alt+S (or Print Screen) to capture."
 echo "To uninstall: $PREFIX/uninstall.sh"

@@ -51,7 +51,7 @@ Keep `dshot.exe` in a fixed folder (for example `%LOCALAPPDATA%\dshot`), then ri
 
 <p><img src="linux/dshot/assets/dshot.png" width="64" alt="dshot icon"> <img src="linux/dshot/assets/dshot-light.png" width="64" alt="dshot icon for dark panels"></p>
 
-**Linux Mint (Cinnamon) is supported:** use the same `dshot-linux.tar.gz`. The installer adds dshot to the Mint menu with its icon, shows it in the Cinnamon panel tray (with the light variant above, made for dark panels) and binds Print Screen right away. If you installed an earlier version, run `./install.sh` again to update the app and its icon.
+**Linux Mint (Cinnamon) is supported:** use the same `dshot-linux.tar.gz`. The installer adds dshot to the Mint menu with its icon, shows it in the Cinnamon panel tray (with the light variant above, made for dark panels) and binds **Ctrl+Alt+S** (and, if you accept, Print Screen) right away. If you installed an earlier version, run `./install.sh` again to update the app and its icon.
 
 Works on CachyOS/Arch and Linux Mint/Ubuntu (other distributions with Python 3, PySide6 and Tesseract should work too), on X11 and Wayland (KDE Plasma, Cinnamon, GNOME).
 
@@ -65,11 +65,11 @@ The installer (asks for your password to install packages):
 
 - installs Qt for Python (PySide6), jeepney and Tesseract with English and Spanish data via `pacman` or `apt`; on Mint/Ubuntu, where PySide6 is not packaged, it puts PySide6 in a private environment under `~/.local/share/dshot`;
 - installs dshot for your user only: `~/.local/bin/dshot`, an app-menu entry and the icon;
-- optionally starts dshot at login and binds **Print Screen** to it. On Cinnamon (Mint) this applies immediately; on KDE Plasma (CachyOS) after you log out and back in. Elsewhere it prints the command to bind: `~/.local/bin/dshot --capture`.
+- binds **Ctrl+Alt+S** to a capture, as on Windows, and optionally **Print Screen** too (replacing the desktop's screenshot key); it can also start dshot at login. On Cinnamon (Mint) the keys work immediately; on KDE Plasma (CachyOS) after you log out and back in. Elsewhere it prints the command to bind: `~/.local/bin/dshot --capture`.
 
-Everything else works as on Windows: left-click the tray icon to capture, same toolbar and shortcuts, and running `dshot` again while it runs starts a capture. On Wayland the screen is read through the desktop's screenshot portal, which may ask for permission the first time.
+Everything else works as on Windows: press Ctrl+Alt+S or left-click the tray icon to capture, same toolbar and shortcuts, and running `dshot` again while it runs starts a capture. On Wayland the screen is read through the desktop's screenshot portal, which may ask for permission the first time.
 
-Uninstall with `~/.local/share/dshot/uninstall.sh`; it also restores the desktop's own Print Screen binding.
+Uninstall with `~/.local/share/dshot/uninstall.sh`; it also removes the shortcuts and restores the desktop's own Print Screen binding.
 
 ## Troubleshooting
 
