@@ -198,8 +198,9 @@ def portal_screenshot(timeout: float = 60) -> cairo.ImageSurface:
     sender = bus.get_unique_name().lstrip(":").replace(".", "_")
     request_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
     loop = GLib.MainLoop()
-    deadline = time.monotonic() + timeout
     response = None
+    error = None
+    pending = Gio.Cancellable()
 
     def receive(_bus, _sender, path, _interface, _signal, parameters):
         nonlocal response
@@ -207,36 +208,42 @@ def portal_screenshot(timeout: float = 60) -> cairo.ImageSurface:
             response = parameters.unpack()
             loop.quit()
 
+    def opened(connection, result, *_):
+        nonlocal request_path, error
+        try:
+            request_path, = connection.call_finish(result).unpack()
+        except GLib.Error as exc:
+            error = exc
+            loop.quit()
+
     def expire(*_):
         loop.quit()
         return False
 
-    # Subscribe before asking: the portal can emit Response as soon as it returns.
-    # Match the returned handle too, in case the portal assigns a different path.
+    # Subscribe first, and keep dispatching GTK events while the portal asks for consent.
     subscription = bus.signal_subscribe(
         portal, "org.freedesktop.portal.Request", "Response", None, None,
         Gio.DBusSignalFlags.NONE, receive,
     )
+    timeout_ms = max(1, int(timeout * 1000))
+    timer = GLib.timeout_source_new(timeout_ms)
+    timer.set_callback(expire)
+    timer.attach()
     try:
         options = {"handle_token": GLib.Variant("s", token), "interactive": GLib.Variant("b", False)}
-        reply = bus.call_sync(
+        bus.call(
             portal, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Screenshot",
             "Screenshot", GLib.Variant("(sa{sv})", ("", options)), GLib.VariantType.new("(o)"),
-            Gio.DBusCallFlags.NONE, max(1, int(timeout * 1000)), None,
+            Gio.DBusCallFlags.NONE, timeout_ms, pending, opened,
         )
-        request_path, = reply.unpack()
-        timer = GLib.timeout_source_new(max(1, int((deadline - time.monotonic()) * 1000)))
-        timer.set_callback(expire)
-        timer.attach()
-        try:
-            loop.run()
-        finally:
-            timer.destroy()
-    except GLib.Error as exc:
-        raise CaptureError(f"Screenshot portal error: {exc.message}") from exc
+        loop.run()
     finally:
+        timer.destroy()
         bus.signal_unsubscribe(subscription)
+        pending.cancel()
 
+    if error is not None:
+        raise CaptureError(f"Screenshot portal error: {error.message}") from error
     if response is None:
         raise CaptureError("The screenshot portal did not answer.")
     status, results = response

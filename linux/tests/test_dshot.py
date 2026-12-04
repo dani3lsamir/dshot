@@ -22,7 +22,7 @@ from dshot.backend import gdk_backend_override  # noqa: E402
 from dshot.capture import CaptureError, ScreenShot, cinnamon_wayland_screens, crop_rects, portal_screenshot, split_virtual_desktop  # noqa: E402
 from dshot.geometry import Rect  # noqa: E402
 from dshot.ocr import OcrJob, clean  # noqa: E402
-from dshot.overlay import PALETTE, CaptureSession, Mark, Tool, compose  # noqa: E402
+from dshot.overlay import PALETTE, CaptureSession, Mark, Tool, compose, selection_damage  # noqa: E402
 
 BLUE = (0x2d / 255, 0x6c / 255, 0xdf / 255)
 RED = (0xdf / 255, 0x2d / 255, 0x2d / 255)
@@ -162,15 +162,16 @@ class PortalTests(unittest.TestCase):
             bus.get_unique_name.return_value = ":1.42"
             returned_handle = "/org/freedesktop/portal/desktop/request/1_42/alternate"
             bus.signal_subscribe.return_value = 7
-            bus.call_sync.return_value = GLib.Variant("(o)", (returned_handle,))
+            bus.call_finish.return_value = GLib.Variant("(o)", (returned_handle,))
 
-            def schedule_response(*args):
-                callback = args[6]
+            def start_request(*args):
+                opened = args[9]
+                callback = bus.signal_subscribe.call_args.args[6]
+                GLib.idle_add(opened, bus, None)
                 GLib.idle_add(callback, bus, "", returned_handle, "", "Response",
                               GLib.Variant("(ua{sv})", (0, {"uri": GLib.Variant("s", path.as_uri())})))
-                return 7
 
-            bus.signal_subscribe.side_effect = schedule_response
+            bus.call.side_effect = start_request
             with patch("dshot.capture.Gio.bus_get_sync", return_value=bus):
                 capture = portal_screenshot(timeout=1)
             self.assertEqual((capture.get_width(), capture.get_height()), (9, 6))
@@ -181,7 +182,6 @@ class PortalTests(unittest.TestCase):
         bus = Mock()
         bus.get_unique_name.return_value = ":1.42"
         bus.signal_subscribe.return_value = 8
-        bus.call_sync.return_value = GLib.Variant("(o)", ("/request",))
         with patch("dshot.capture.Gio.bus_get_sync", return_value=bus):
             with self.assertRaisesRegex(CaptureError, "did not answer"):
                 portal_screenshot(timeout=0.01)
@@ -189,6 +189,15 @@ class PortalTests(unittest.TestCase):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_small_selection_change_does_not_repaint_its_interior(self):
+        region = selection_damage(Rect(20, 20, 1600, 800), Rect(20, 20, 1610, 800))
+        self.assertFalse(region.contains_point(800, 400))
+        self.assertTrue(region.contains_point(1625, 400))
+        self.assertTrue(region.contains_point(35, 35))
+        area = sum(region.get_rectangle(i).width * region.get_rectangle(i).height
+                   for i in range(region.num_rectangles()))
+        self.assertLess(area, 1600 * 800 * 0.06)
+
     def test_crop_rects_side_by_side_scaled(self):
         # Two 1920x1080 logical screens captured by the portal at 2x.
         rects = crop_rects(7680, 2160, [Rect(0, 0, 1920, 1080), Rect(1920, 0, 1920, 1080)])
@@ -363,12 +372,13 @@ class OverlayTests(unittest.TestCase):
         session = self.make_session()
         overlay = session.overlays[0]
         areas = []
-        overlay.queue_area = areas.append
+        overlay.area.queue_draw_region = areas.append
         overlay.press(100, 100, 1)
         areas.clear()
         overlay.motion(200, 150)
         overlay.motion(180, 170)
-        self.assertEqual(areas[-1], Rect(98, 98, 104, 74))  # Old and new selection, plus the border.
+        self.assertTrue(areas[-1].contains_point(195, 125))
+        self.assertFalse(areas[-1].contains_point(150, 140))
         overlay.release(180, 170, 1)
         self.assertEqual(overlay.selection, Rect(100, 100, 80, 70))
         session.close()
@@ -437,12 +447,13 @@ class OverlayTests(unittest.TestCase):
         session = self.make_session()
         session.show()
         overlay = session.overlays[0]
+        x11 = Gdk.Display.get_default().__gtype__.name == "GdkX11Display"
         for _ in range(20):
-            if session._grabbed:
+            if overlay.get_mapped() and (session._grabbed or not x11):
                 break
             pump(0.1)
         self.assertTrue(overlay.get_mapped())
-        self.assertTrue(session._grabbed)
+        self.assertEqual(session._grabbed, x11)
         session.close()
         pump(0.1)
 

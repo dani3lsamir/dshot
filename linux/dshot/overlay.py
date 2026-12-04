@@ -125,6 +125,28 @@ def draw_mark(cr: cairo.Context, mark: Mark) -> None:
     cr.restore()
 
 
+def selection_damage(previous: Rect, current: Rect) -> cairo.Region:
+    """Invalidate changed shading, borders, handles and the size badge."""
+    def region(rect: Rect) -> cairo.Region:
+        if rect.is_empty():
+            return cairo.Region()
+        return cairo.Region(cairo.RectangleInt(*map(int, (rect.x, rect.y, rect.w, rect.h))))
+
+    if previous == current:
+        return cairo.Region()
+    previous, current = previous.aligned(), current.aligned()
+    damage = region(previous)
+    damage.xor(region(current))
+    for rect in (previous, current):
+        if rect.is_empty():
+            continue
+        border = region(rect.adjusted(-5, -5, 5, 5))
+        border.subtract(region(rect.adjusted(5, 5, -5, -5)))
+        damage.union(border)
+        damage.union(region(Rect(rect.x + 5, rect.y + 5, 148, 24).intersected(rect)))
+    return damage
+
+
 def compose(image: cairo.ImageSurface, view_size: tuple[float, float], selection: Rect,
             marks: list[Mark] | None) -> cairo.ImageSurface:
     """Crops the selection out of the screenshot at full resolution and paints the annotations on it."""
@@ -468,6 +490,11 @@ class OverlayWindow(Gtk.Window):
     def queue_area(self, area: Rect) -> None:
         self.area.queue_draw_area(int(area.x), int(area.y), int(area.w), int(area.h))
 
+    def update_selection(self, previous: Rect) -> None:
+        damage = selection_damage(previous, self.selection)
+        if not damage.is_empty():
+            self.area.queue_draw_region(damage)
+
     def update_area(self, area: Rect) -> None:
         """Repaints only around `area` (plus the selection border), not the whole screen, while dragging."""
         self.queue_area(area.aligned().adjusted(-2, -2, 2, 2))
@@ -587,27 +614,31 @@ class OverlayWindow(Gtk.Window):
             if self._resize_handle in (4, 5, 6):
                 bottom = max(py, top + MIN_SELECTION)
             self.selection = Rect(left, top, right - left, bottom - top)
-            self.update_area(previous.united(self.selection).adjusted(-6, -6, 6, 6))
+            self.update_selection(previous)
             return
         if self.tool is Tool.SELECT:
             previous = self.selection
             self.selection = Rect.from_points(self._drag_start, pos).intersected(Rect(0, 0, vw, vh))
-            self.update_area(previous.united(self.selection))
+            self.update_selection(previous)
         elif self._active:
             s = self.selection
             pos = (min(max(x, s.x), s.right), min(max(y, s.y), s.bottom))
+            last = self._active.points[-1]
             if self._active.tool is Tool.PEN:
-                # Skip points closer than ~1.5 px: fewer points, same stroke.
-                last = self._active.points[-1]
                 if math.hypot(pos[0] - last[0], pos[1] - last[1]) >= 1.5:
                     self._active.points.append(pos)
-            else:
+                    self.update_area(Rect.from_points(last, pos).adjusted(-4, -4, 4, 4))
+            elif pos != last:
+                start = self._active.points[0]
+                previous = Rect.from_points(start, last).adjusted(-16, -16, 16, 16)
+                current = Rect.from_points(start, pos).adjusted(-16, -16, 16, 16)
                 self._active.points[-1] = pos
-            self.update_area(s)  # Marks are clipped to the selection.
+                self.update_area(previous.united(current))
 
     def release(self, x: float, y: float, button: int) -> None:
         if self._drag_start is None or button != 1:
             return
+        self.motion(x, y)
         self._drag_start = None
         if self._resize_handle >= 0:
             self._resize_handle = -1
@@ -797,14 +828,15 @@ class CaptureSession:
         self.overlays = [OverlayWindow(self, shot) for shot in shots]
         self._keyboard_owner: OverlayWindow | None = None
         self._grab_retry = 0
+        self._grab_timer = 0
         self._grabbed = False
         self._closed = False
 
     def show(self) -> None:
         screen = Gdk.Screen.get_default()
         for overlay in self.overlays:
-            overlay.show_all()  # The toolbar stays hidden (no_show_all) until a region is selected.
             overlay.fullscreen_on_monitor(screen, overlay.shot.monitor)
+            overlay.show_all()  # The toolbar stays hidden (no_show_all) until a region is selected.
         # Give the keyboard to the monitor under the mouse so shortcuts work straight away.
         self.activate(self._overlay_under_pointer() or self.overlays[0])
 
@@ -845,15 +877,28 @@ class CaptureSession:
         window = overlay.get_window() if overlay is not None else None
         if self._closed or window is None or not window.is_viewable():
             return
-        seat = window.get_display().get_default_seat()
+        display = window.get_display()
+        # Native Wayland owns focus and already routes input to the fullscreen window.
+        # A GDK seat grab can interfere with the compositor's pointer and focus handling.
+        if display.__gtype__.name != "GdkX11Display":
+            return
+        seat = display.get_default_seat()
         status = seat.grab(window, Gdk.SeatCapabilities.KEYBOARD, False, None, None, None, None)
         self._grabbed = status == Gdk.GrabStatus.SUCCESS
-        if not self._grabbed and self._grab_retry < 20:
+        if not self._grabbed and not self._grab_timer and self._grab_retry < 20:
             # The window manager may still be making the window full screen; try again shortly.
             self._grab_retry += 1
-            GLib.timeout_add(50, lambda: (self._try_grab(), False)[1])
+            self._grab_timer = GLib.timeout_add(50, self._retry_keyboard)
+
+    def _retry_keyboard(self) -> bool:
+        self._grab_timer = 0
+        self._try_grab()
+        return False
 
     def release_keyboard(self) -> None:
+        if self._grab_timer:
+            GLib.source_remove(self._grab_timer)
+            self._grab_timer = 0
         if self._grabbed:
             display = Gdk.Display.get_default()
             if display is not None:
