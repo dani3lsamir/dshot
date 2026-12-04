@@ -12,6 +12,10 @@ añadiéndole las instrucciones de descarga.
 - Mismas funciones que antes: selección con asas, rectángulo, flecha, lápiz, texto (con acentos y ñ mediante teclas muertas), color, deshacer, copiar, guardar PNG, OCR en inglés y español, bandeja, inicio con la sesión e instancia única.
 - Bandeja: en Cinnamon usa el icono XApp nativo (clic izquierdo captura, clic derecho abre el menú). En KDE Plasma y GNOME usa AppIndicator, que abre el menú con el clic izquierdo (primera opción **Capture**; clic central captura).
 - Guardar propone la carpeta de imágenes del usuario en su idioma (p. ej. `~/Imágenes`).
+- Nuevo modo **bajo demanda**: `./install.sh --on-demand` instala un lanzador que captura y se cierra al terminar, sin proceso en la bandeja (`dshot --once`).
+- El portal de capturas se usa con Gio (ya no hace falta `jeepney`) y da tiempo a que el escritorio pida permiso la primera vez.
+- En Wayland, lo copiado (imagen o texto del OCR) sigue disponible después de cerrar dshot si está instalado `wl-clipboard`; el instalador lo añade en sesiones Wayland.
+- En Wayland, la capa de selección responde mejor: solo se redibujan las zonas que cambian y la ventana deja de volver a mostrarse una y otra vez.
 
 **Cinnamon en Wayland (Linux Mint)**
 - En la sesión Wayland de Cinnamon, dshot dibuja la capa de selección por XWayland, porque Cinnamon Wayland aún no respeta bien la pantalla completa ni el foco de teclado de estas ventanas. La captura sigue pasando por el portal de capturas. `GDK_BACKEND` definido por el usuario siempre tiene prioridad.
