@@ -4,7 +4,7 @@ Notas de cada versión publicada. El workflow de release toma la sección del ta
 correspondiente (por ejemplo `## v0.9.0`) y la usa como cuerpo del release en GitHub,
 añadiéndole las instrucciones de descarga.
 
-## v0.10.0 (sin publicar)
+## v0.10.0
 
 **Linux: GTK en lugar de Qt**
 - La versión de Linux se reescribió con **GTK 3**, que Linux Mint ya trae instalado. Ya no se descargan ~100 MB de Qt con pip ni se crea un entorno de Python privado: dshot usa el Python del sistema. En CachyOS/Arch se instalan los paquetes GTK de pacman (pequeños).
