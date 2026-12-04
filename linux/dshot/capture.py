@@ -1,8 +1,10 @@
 """Screen capture: direct grab on X11, xdg-desktop-portal Screenshot on Wayland.
 
 Wayland compositors do not let applications read the screen, so there the image comes from the
-portal (the same API GNOME, KDE and others use for screenshot tools). On X11 each screen is
+portal (the same API GNOME, KDE and Cinnamon use for screenshot tools). On X11 each monitor is
 grabbed directly, which is instant and needs no permission.
+
+Images are cairo RGB24 surfaces at device resolution; geometries are logical (GDK) pixels.
 """
 
 import os
@@ -10,8 +12,13 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 
-from PySide6.QtCore import QRect
-from PySide6.QtGui import QGuiApplication, QImage, QScreen
+import cairo
+import gi
+
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk  # noqa: E402
+
+from dshot.geometry import Rect  # noqa: E402
 
 
 class CaptureError(Exception):
@@ -20,68 +27,112 @@ class CaptureError(Exception):
 
 @dataclass
 class ScreenShot:
-    screen: QScreen
-    geometry: QRect  # logical geometry of the screen on the virtual desktop
-    image: QImage  # the screen's pixels at device resolution
+    monitor: int  # index of the Gdk.Monitor
+    geometry: Rect  # logical geometry of the monitor on the virtual desktop
+    image: cairo.ImageSurface  # the monitor's pixels at device resolution, RGB24
 
 
 def is_wayland_session() -> bool:
-    # Also true when Qt runs through XWayland: X11 grabs there only see X11 windows.
+    # Also true when GTK runs through XWayland: X11 grabs there only see X11 windows.
     return bool(os.environ.get("WAYLAND_DISPLAY")) or os.environ.get("XDG_SESSION_TYPE") == "wayland"
 
 
+def monitor_geometries() -> list[Rect]:
+    display = Gdk.Display.get_default()
+    if display is None:
+        return []
+    result = []
+    for i in range(display.get_n_monitors()):
+        g = display.get_monitor(i).get_geometry()
+        result.append(Rect(g.x, g.y, g.width, g.height))
+    return result
+
+
 def grab_screens() -> list[ScreenShot]:
-    screens = QGuiApplication.screens()
-    if not screens:
+    geometries = monitor_geometries()
+    if not geometries:
         raise CaptureError("No screen found.")
     if is_wayland_session():
-        return split_virtual_desktop(portal_screenshot(), screens)
+        return split_virtual_desktop(portal_screenshot(), geometries)
+    root = Gdk.get_default_root_window()
     shots = []
-    for screen in screens:
-        image = screen.grabWindow(0).toImage()
-        if image.isNull():
-            raise CaptureError(f"Could not read screen {screen.name()}.")
-        shots.append(ScreenShot(screen, screen.geometry(), opaque(image)))
+    for i, g in enumerate(geometries):
+        # Returns device pixels: width/height times the window scale factor.
+        pixbuf = Gdk.pixbuf_get_from_window(root, int(g.x), int(g.y), int(g.w), int(g.h))
+        if pixbuf is None:
+            raise CaptureError(f"Could not read screen {i + 1}.")
+        shots.append(ScreenShot(i, g, surface_from_pixbuf(pixbuf)))
     return shots
 
 
-def split_virtual_desktop(full: QImage, screens: list[QScreen]) -> list[ScreenShot]:
-    """Cuts a whole-desktop image into one image per screen.
+def surface_from_pixbuf(pixbuf) -> cairo.ImageSurface:
+    surface = cairo.ImageSurface(cairo.FORMAT_RGB24, pixbuf.get_width(), pixbuf.get_height())
+    cr = cairo.Context(surface)
+    Gdk.cairo_set_source_pixbuf(cr, pixbuf, 0, 0)
+    cr.paint()
+    surface.flush()
+    return surface
 
-    Assumes a uniform scale across screens; mixed per-monitor scaling may be slightly off.
+
+def pixbuf_from_surface(surface: cairo.ImageSurface):
+    return Gdk.pixbuf_get_from_surface(surface, 0, 0, surface.get_width(), surface.get_height())
+
+
+def opaque(image: cairo.ImageSurface) -> cairo.ImageSurface:
+    """The image as RGB24, which cairo paints fastest.
+
+    Portal screenshots are PNG files that load with an (unused) alpha channel; painting those
+    blends every pixel on each repaint. Screen pixels are opaque, so convert once up front.
     """
-    crops = crop_rects(full.width(), full.height(), [screen.geometry() for screen in screens])
-    # A single screen is the whole image: use it as is instead of copying every pixel.
-    return [ScreenShot(screen, screen.geometry(), opaque(full if crop == full.rect() else full.copy(crop)))
-            for screen, crop in zip(screens, crops)]
-
-
-def opaque(image: QImage) -> QImage:
-    """The image in the format Qt paints fastest.
-
-    Portal screenshots are PNG files that often load with an (unused) alpha channel; painting those
-    converts every pixel on each repaint. Screen pixels are opaque, so convert once up front.
-    """
-    if image.format() == QImage.Format.Format_RGB32:
+    if image.get_format() == cairo.FORMAT_RGB24:
         return image
-    return image.convertToFormat(QImage.Format.Format_RGB32)
+    out = cairo.ImageSurface(cairo.FORMAT_RGB24, image.get_width(), image.get_height())
+    cr = cairo.Context(out)
+    cr.set_source_surface(image, 0, 0)
+    cr.paint()
+    out.flush()
+    return out
 
 
-def crop_rects(width: int, height: int, geometries: list[QRect]) -> list[QRect]:
-    """Pixel rectangle of each screen inside a whole-desktop image of the given size."""
-    virtual = QRect()
+def crop(image: cairo.ImageSurface, rect: Rect) -> cairo.ImageSurface:
+    """Copy of a whole-pixel area of `image` (RGB24)."""
+    out = cairo.ImageSurface(cairo.FORMAT_RGB24, max(1, int(rect.w)), max(1, int(rect.h)))
+    cr = cairo.Context(out)
+    cr.set_operator(cairo.OPERATOR_SOURCE)
+    cr.set_source_surface(image, -rect.x, -rect.y)
+    cr.paint()
+    out.flush()
+    return out
+
+
+def split_virtual_desktop(full: cairo.ImageSurface, geometries: list[Rect]) -> list[ScreenShot]:
+    """Cuts a whole-desktop image into one image per monitor.
+
+    Assumes a uniform scale across monitors; mixed per-monitor scaling may be slightly off.
+    """
+    full = opaque(full)
+    whole = Rect(0, 0, full.get_width(), full.get_height())
+    rects = crop_rects(full.get_width(), full.get_height(), geometries)
+    # A single monitor is the whole image: use it as is instead of copying every pixel.
+    return [ScreenShot(i, g, full if r == whole else crop(full, r))
+            for i, (g, r) in enumerate(zip(geometries, rects))]
+
+
+def crop_rects(width: int, height: int, geometries: list[Rect]) -> list[Rect]:
+    """Pixel rectangle of each monitor inside a whole-desktop image of the given size."""
+    virtual = Rect()
     for g in geometries:
         virtual = virtual.united(g)
-    if virtual.width() <= 0 or virtual.height() <= 0:
-        # No usable geometry: treat the whole image as covering each screen rather than divide by zero.
-        return [QRect(0, 0, width, height) for _ in geometries]
-    sx = width / virtual.width()
-    sy = height / virtual.height()
-    return [QRect(round((g.x() - virtual.x()) * sx), round((g.y() - virtual.y()) * sy),
-                  round(g.width() * sx), round(g.height() * sy)) for g in geometries]
+    if virtual.w <= 0 or virtual.h <= 0:
+        # No usable geometry: treat the whole image as covering each monitor rather than divide by zero.
+        return [Rect(0, 0, width, height) for _ in geometries]
+    sx = width / virtual.w
+    sy = height / virtual.h
+    return [Rect(round((g.x - virtual.x) * sx), round((g.y - virtual.y) * sy),
+                 round(g.w * sx), round(g.h * sy)) for g in geometries]
 
 
-def portal_screenshot(timeout: float = 60) -> QImage:
+def portal_screenshot(timeout: float = 60) -> cairo.ImageSurface:
     try:
         from jeepney import DBusAddress, MatchRule, message_bus, new_method_call
         from jeepney.io.blocking import Proxy, open_dbus_connection
@@ -122,15 +173,15 @@ def portal_screenshot(timeout: float = 60) -> QImage:
     path = urllib.parse.unquote(urllib.parse.urlparse(uri).path)
     if not path:
         raise CaptureError("The screenshot portal returned an empty path.")
-    # The portal writes a file just for this request (some desktops into ~/Pictures); we only
-    # need its pixels, so always remove it afterwards, even if the read fails.
+    # The portal writes a file just for this request (Cinnamon into ~/Pictures); we only need
+    # its pixels, so always remove it afterwards, even if the read fails.
     try:
-        image = QImage(path)
+        image = cairo.ImageSurface.create_from_png(path)
+    except (cairo.Error, OSError, MemoryError) as exc:
+        raise CaptureError("The screenshot portal returned an unreadable image.") from exc
     finally:
         try:
             os.remove(path)
         except OSError:
             pass
-    if image.isNull():
-        raise CaptureError("The screenshot portal returned an unreadable image.")
     return image

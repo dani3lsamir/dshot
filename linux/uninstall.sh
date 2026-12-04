@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Removes dshot for the current user and restores the Print Screen key. Distro packages
-# (PySide6, Tesseract...) are left installed because other apps may use them.
+# (GTK bindings, Tesseract...) are left installed because other apps may use them.
 set -uo pipefail
 
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"

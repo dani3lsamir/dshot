@@ -1,10 +1,13 @@
-"""Toolbar icons: the same 16x16 stroke paths as the Windows build, rendered with QtSvg."""
+"""Toolbar icons: the same 16x16 stroke paths as the Windows build, rendered from SVG at 2x."""
 
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
-from PySide6.QtSvg import QSvgRenderer
+import cairo
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf  # noqa: E402
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -18,41 +21,39 @@ COPY = "M6,6 H13.5 V13.5 H6 Z M3.5,10.5 H2.5 V2.5 H10.5 V3.5"
 SAVE = "M2.5,2.5 H11 L13.5,5 V13.5 H2.5 Z M5,2.5 V6 H10 V2.5 M5,13.5 V9.5 H11 V13.5"
 CLOSE = "M4,4 L12,12 M12,4 L4,12"
 
-# Rendered at 2x so icons stay sharp on HiDPI screens; Qt scales them down to 16 px elsewhere.
+# Rendered at 2x so icons stay sharp on HiDPI screens; the surface's device scale keeps them 16 px.
 _SCALE = 2
 
 
-def stroke_icon(path_data: str, color: str = "#ffffff") -> QIcon:
+def stroke_icon(path_data: str, color: str = "#ffffff") -> cairo.ImageSurface:
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
         f'<path d="{path_data}" fill="none" stroke="{color}" stroke-width="1.5" '
         'stroke-linecap="round" stroke-linejoin="round"/></svg>'
     )
-    renderer = QSvgRenderer(QByteArray(svg.encode()))
-    pixmap = QPixmap(16 * _SCALE, 16 * _SCALE)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    renderer.render(painter)
-    painter.end()
-    pixmap.setDevicePixelRatio(_SCALE)
-    return QIcon(pixmap)
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.set_size(16 * _SCALE, 16 * _SCALE)
+    loader.write(svg.encode())
+    loader.close()
+    surface = Gdk.cairo_surface_create_from_pixbuf(loader.get_pixbuf(), _SCALE, None)
+    return surface
 
 
-def color_icon(color: QColor) -> QIcon:
+def color_icon(rgb: tuple[float, float, float]) -> cairo.ImageSurface:
     """Filled circle showing the current annotation color."""
-    pixmap = QPixmap(16 * _SCALE, 16 * _SCALE)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.scale(_SCALE, _SCALE)
-    painter.setPen(QPen(QColor("white"), 1.4))
-    painter.setBrush(color)
-    painter.drawEllipse(QRectF(2, 2, 12, 12))
-    painter.end()
-    pixmap.setDevicePixelRatio(_SCALE)
-    return QIcon(pixmap)
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 16 * _SCALE, 16 * _SCALE)
+    surface.set_device_scale(_SCALE, _SCALE)
+    cr = cairo.Context(surface)
+    cr.arc(8, 8, 6, 0, 6.2832)
+    cr.set_source_rgb(*rgb)
+    cr.fill_preserve()
+    cr.set_source_rgb(1, 1, 1)
+    cr.set_line_width(1.4)
+    cr.stroke()
+    surface.flush()
+    return surface
 
 
-def app_icon(light: bool = False) -> QIcon:
+def app_icon_path(light: bool = False) -> str:
     """The dshot logo; the light variant stays visible on dark panels."""
-    return QIcon(str(ASSETS / ("dshot-light.png" if light else "dshot.png")))
+    return str(ASSETS / ("dshot-light.png" if light else "dshot.png"))

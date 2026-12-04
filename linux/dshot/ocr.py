@@ -1,11 +1,16 @@
 """Offline OCR with Tesseract (English and Spanish), run asynchronously so the UI stays responsive."""
 
+import io
 import re
 import shutil
 import subprocess
+from typing import Callable
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QProcess, Qt, QTimer, Signal
-from PySide6.QtGui import QImage
+import cairo
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
 
 PREFERRED_LANGUAGES = ("eng", "spa")
 OCR_TIMEOUT_MS = 30_000
@@ -39,18 +44,20 @@ def ocr_languages() -> str:
     return _cached_langs
 
 
-def prepare(image: QImage) -> bytes:
+def prepare(image: cairo.ImageSurface) -> bytes:
     """PNG bytes for Tesseract; small captures are upscaled, which noticeably improves accuracy."""
-    if image.height() < 400:
-        factor = 2 if image.height() >= 100 else 3
-        image = image.scaled(image.width() * factor, image.height() * factor,
-                             Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    data = QByteArray()
-    buffer = QBuffer(data)
-    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-    image.save(buffer, "PNG")
-    buffer.close()
-    return bytes(data)
+    if image.get_height() < 400:
+        factor = 2 if image.get_height() >= 100 else 3
+        scaled = cairo.ImageSurface(cairo.FORMAT_RGB24, image.get_width() * factor, image.get_height() * factor)
+        cr = cairo.Context(scaled)
+        cr.scale(factor, factor)
+        cr.set_source_surface(image, 0, 0)
+        cr.get_source().set_filter(cairo.FILTER_BEST)
+        cr.paint()
+        image = scaled
+    buffer = io.BytesIO()
+    image.write_to_png(buffer)
+    return buffer.getvalue()
 
 
 def clean(text: str) -> str:
@@ -58,69 +65,74 @@ def clean(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
-class OcrJob(QObject):
-    """Runs `tesseract stdin stdout` in the background and emits the recognized text."""
+class OcrJob:
+    """Runs `tesseract stdin stdout` in the background; calls on_done(text) or on_failed(message)."""
 
-    finished = Signal(str)
-    failed = Signal(str)
-
-    def __init__(self, image: QImage, parent: QObject | None = None):
-        super().__init__(parent)
+    def __init__(self, image: cairo.ImageSurface, on_done: Callable[[str], None],
+                 on_failed: Callable[[str], None]):
         self._image = image
+        self._on_done = on_done
+        self._on_failed = on_failed
+        self._process: Gio.Subprocess | None = None
+        self._cancellable = Gio.Cancellable()
+        self._timeout_id = 0
         self._cancelled = False
-        self._process = QProcess(self)
-        self._process.started.connect(self._on_started)
-        self._process.finished.connect(self._on_finished)
-        self._process.errorOccurred.connect(self._on_error)
-        self._timeout = QTimer(self)
-        self._timeout.setSingleShot(True)
-        self._timeout.timeout.connect(self._on_timeout)
 
     def start(self) -> None:
         try:
             langs = ocr_languages()
+            self._process = Gio.Subprocess.new(
+                ["tesseract", "stdin", "stdout", "-l", langs, "--psm", "3"],
+                Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
         except (OcrError, OSError, subprocess.SubprocessError) as exc:
-            self.failed.emit(str(exc))
+            GLib.idle_add(self._fail, str(exc))
             return
-        self._timeout.start(OCR_TIMEOUT_MS)
-        self._process.start("tesseract", ["stdin", "stdout", "-l", langs, "--psm", "3"])
+        except GLib.Error as exc:
+            GLib.idle_add(self._fail, f"Could not start Tesseract: {exc.message}")
+            return
+        self._timeout_id = GLib.timeout_add(OCR_TIMEOUT_MS, self._on_timeout)
+        self._process.communicate_async(GLib.Bytes.new(prepare(self._image)), self._cancellable, self._on_finished)
 
     def cancel(self) -> None:
-        """Stop a running recognition (e.g. the user closed the capture); emits nothing."""
+        """Stop a running recognition (e.g. the user closed the capture); reports nothing."""
         self._cancelled = True
-        self._timeout.stop()
-        if self._process.state() != QProcess.ProcessState.NotRunning:
-            self._process.kill()
-            self._process.waitForFinished(500)
+        self._stop_timer()
+        self._cancellable.cancel()
+        if self._process is not None:
+            self._process.force_exit()
 
-    def _on_started(self) -> None:
-        # Feed the image only once the process is up, so stdin is never written to a dead pipe.
+    def _stop_timer(self) -> None:
+        if self._timeout_id:
+            GLib.source_remove(self._timeout_id)
+            self._timeout_id = 0
+
+    def _fail(self, message: str) -> bool:
+        if not self._cancelled:
+            self._on_failed(message)
+        return False
+
+    def _on_timeout(self) -> bool:
+        self._timeout_id = 0
+        if not self._cancelled:
+            self.cancel()
+            self._on_failed("Tesseract timed out.")
+        return False
+
+    def _on_finished(self, process: Gio.Subprocess, result) -> None:
+        self._stop_timer()
         if self._cancelled:
             return
-        self._process.write(prepare(self._image))
-        self._process.closeWriteChannel()
-
-    def _on_timeout(self) -> None:
-        if self._cancelled:
+        try:
+            _, out, err = process.communicate_finish(result)
+        except GLib.Error as exc:
+            self._on_failed(f"Tesseract failed: {exc.message}")
             return
-        self.cancel()
-        self.failed.emit("Tesseract timed out.")
-
-    def _on_finished(self, code: int, _status) -> None:
-        self._timeout.stop()
-        if self._cancelled:
+        if not process.get_if_exited():
+            self._on_failed("Tesseract crashed.")
             return
-        if code != 0:
-            err = bytes(self._process.readAllStandardError()).decode(errors="replace").strip()
-            self.failed.emit(f"Tesseract failed: {err or code}")
+        if process.get_exit_status() != 0:
+            message = bytes(err.get_data() or b"").decode(errors="replace").strip() if err else ""
+            self._on_failed(f"Tesseract failed: {message or process.get_exit_status()}")
             return
-        self.finished.emit(clean(bytes(self._process.readAllStandardOutput()).decode(errors="replace")))
-
-    def _on_error(self, error) -> None:
-        self._timeout.stop()
-        if self._cancelled:
-            return
-        if error == QProcess.ProcessError.FailedToStart:
-            self.failed.emit("Could not start Tesseract.")
-        elif error == QProcess.ProcessError.Crashed:
-            self.failed.emit("Tesseract crashed.")
+        text = bytes(out.get_data() or b"").decode(errors="replace") if out else ""
+        self._on_done(clean(text))

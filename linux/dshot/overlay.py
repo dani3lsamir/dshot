@@ -1,4 +1,4 @@
-"""The capture UI: a frozen screenshot per screen, Lightshot-style selection, toolbar and annotations.
+"""The capture UI: a frozen screenshot per monitor, Lightshot-style selection, toolbar and annotations.
 
 Annotations are stored in logical (widget) coordinates and drawn by one function, both on screen
 and into the exported image, so what you see is exactly what gets copied or saved.
@@ -9,16 +9,24 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, auto
 from pathlib import Path
+from typing import Callable
 
-from PySide6.QtCore import QLineF, QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QImage, QPainter,
-                           QPainterPath, QPen, QPolygonF)
-from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QMessageBox, QToolButton,
-                               QWidget)
+import cairo
+import gi
 
-from dshot import icons
-from dshot.capture import ScreenShot
-from dshot.ocr import OcrJob
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+
+from dshot import icons  # noqa: E402
+from dshot.capture import ScreenShot, crop, pixbuf_from_surface  # noqa: E402
+from dshot.geometry import Rect  # noqa: E402
+from dshot.ocr import OcrJob  # noqa: E402
+
+Point = tuple[float, float]
+Color = tuple[float, float, float]
 
 
 class Tool(Enum):
@@ -29,127 +37,167 @@ class Tool(Enum):
     TEXT = auto()
 
 
-PALETTE = [QColor("#ff0000"), QColor("#1e90ff"), QColor("#32cd32"), QColor("#ffff00"), QColor("#ffffff")]
+def _hex(value: str) -> Color:
+    return tuple(int(value[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+PALETTE: list[Color] = [_hex("#ff0000"), _hex("#1e90ff"), _hex("#32cd32"), _hex("#ffff00"), _hex("#ffffff")]
 STROKE_WIDTH = 2.5
 TEXT_PIXEL_SIZE = 20
-DIM = QColor(0, 0, 0, 110)
+DIM_ALPHA = 110 / 255
 MIN_SELECTION = 6
 
 
 @dataclass
 class Mark:
     tool: Tool
-    color: QColor
-    points: list[QPointF] = field(default_factory=list)
+    color: Color
+    points: list[Point] = field(default_factory=list)
     text: str = ""
 
 
-def text_font() -> QFont:
-    font = QFont()
-    font.setPixelSize(TEXT_PIXEL_SIZE)
-    font.setBold(True)
-    return font
+# ----- text -----
+_measure_context: Pango.Context | None = None
 
 
-def normalized(a: QPointF, b: QPointF) -> QRectF:
-    return QRectF(a, b).normalized()
+def _font(pixel_size: int, bold: bool = True) -> Pango.FontDescription:
+    desc = Pango.FontDescription.from_string("Sans Bold" if bold else "Sans")
+    desc.set_absolute_size(pixel_size * Pango.SCALE)
+    return desc
 
 
-def draw_mark(painter: QPainter, mark: Mark) -> None:
-    pen = QPen(mark.color, STROKE_WIDTH, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
+def text_layout(text: str, cr: cairo.Context | None = None, pixel_size: int = TEXT_PIXEL_SIZE) -> Pango.Layout:
+    global _measure_context
+    if cr is not None:
+        layout = PangoCairo.create_layout(cr)
+    else:
+        if _measure_context is None:
+            _measure_context = PangoCairo.FontMap.get_default().create_context()
+        layout = Pango.Layout.new(_measure_context)
+    layout.set_font_description(_font(pixel_size))
+    layout.set_text(text, -1)
+    return layout
+
+
+def text_bounds(mark: Mark) -> Rect:
+    width, height = text_layout(mark.text).get_pixel_size()
+    x, y = mark.points[0]
+    return Rect(x, y, max(width, 8), height)
+
+
+# ----- drawing -----
+def draw_mark(cr: cairo.Context, mark: Mark) -> None:
+    cr.save()
+    cr.set_source_rgb(*mark.color)
+    cr.set_line_width(STROKE_WIDTH)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
     if mark.tool is Tool.RECTANGLE and len(mark.points) >= 2:
-        painter.drawRect(normalized(mark.points[0], mark.points[-1]))
+        r = Rect.from_points(mark.points[0], mark.points[-1])
+        cr.rectangle(r.x, r.y, r.w, r.h)
+        cr.stroke()
     elif mark.tool is Tool.ARROW and len(mark.points) >= 2:
-        start, end = mark.points[0], mark.points[-1]
-        line = QLineF(start, end)
-        if line.length() < 4:
-            return
-        # Stop the shaft inside the head so the tip stays sharp.
-        angle = math.atan2(end.y() - start.y(), end.x() - start.x())
-        head = 14.0
-        wing = 0.45
-        tip_back = QPointF(end.x() - head * 0.8 * math.cos(angle), end.y() - head * 0.8 * math.sin(angle))
-        painter.drawLine(QLineF(start, tip_back))
-        left = QPointF(end.x() - head * math.cos(angle - wing), end.y() - head * math.sin(angle - wing))
-        right = QPointF(end.x() - head * math.cos(angle + wing), end.y() - head * math.sin(angle + wing))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(mark.color)
-        painter.drawPolygon(QPolygonF([end, left, right]))
+        (x0, y0), (x1, y1) = mark.points[0], mark.points[-1]
+        if math.hypot(x1 - x0, y1 - y0) >= 4:
+            # Stop the shaft inside the head so the tip stays sharp.
+            angle = math.atan2(y1 - y0, x1 - x0)
+            head, wing = 14.0, 0.45
+            cr.move_to(x0, y0)
+            cr.line_to(x1 - head * 0.8 * math.cos(angle), y1 - head * 0.8 * math.sin(angle))
+            cr.stroke()
+            cr.move_to(x1, y1)
+            cr.line_to(x1 - head * math.cos(angle - wing), y1 - head * math.sin(angle - wing))
+            cr.line_to(x1 - head * math.cos(angle + wing), y1 - head * math.sin(angle + wing))
+            cr.close_path()
+            cr.fill()
     elif mark.tool is Tool.PEN and mark.points:
         if len(mark.points) == 1:
-            painter.drawPoint(mark.points[0])
+            cr.arc(mark.points[0][0], mark.points[0][1], STROKE_WIDTH / 2, 0, 2 * math.pi)
+            cr.fill()
         else:
-            path = QPainterPath(mark.points[0])
+            cr.move_to(*mark.points[0])
             for p in mark.points[1:]:
-                path.lineTo(p)
-            painter.drawPath(path)
+                cr.line_to(*p)
+            cr.stroke()
     elif mark.tool is Tool.TEXT and mark.text:
-        painter.setFont(text_font())
-        metrics = QFontMetricsF(painter.font())
-        origin = mark.points[0]
-        for i, line in enumerate(mark.text.split("\n")):
-            painter.drawText(QPointF(origin.x(), origin.y() + metrics.ascent() + i * metrics.lineSpacing()), line)
+        cr.move_to(*mark.points[0])
+        PangoCairo.show_layout(cr, text_layout(mark.text, cr))
+    cr.restore()
 
 
-def text_bounds(mark: Mark) -> QRectF:
-    metrics = QFontMetricsF(text_font())
-    lines = mark.text.split("\n")
-    width = max((metrics.horizontalAdvance(line) for line in lines), default=0)
-    return QRectF(mark.points[0], QPointF(mark.points[0].x() + max(width, 8),
-                                          mark.points[0].y() + metrics.lineSpacing() * len(lines)))
-
-
-def compose(shot_image: QImage, view_size, selection: QRectF, marks: list[Mark] | None) -> QImage:
+def compose(image: cairo.ImageSurface, view_size: tuple[float, float], selection: Rect,
+            marks: list[Mark] | None) -> cairo.ImageSurface:
     """Crops the selection out of the screenshot at full resolution and paints the annotations on it."""
-    sx = shot_image.width() / view_size.width()
-    sy = shot_image.height() / view_size.height()
-    crop = QRect(round(selection.x() * sx), round(selection.y() * sy),
-                 max(1, round(selection.width() * sx)), max(1, round(selection.height() * sy)))
-    crop = crop.intersected(shot_image.rect())
-    # Screenshots are opaque, so RGB32 keeps the PNG smaller than ARGB32 with no visible difference.
-    out = shot_image.copy(crop).convertToFormat(QImage.Format.Format_RGB32)
+    sx = image.get_width() / view_size[0]
+    sy = image.get_height() / view_size[1]
+    area = Rect(round(selection.x * sx), round(selection.y * sy),
+                max(1, round(selection.w * sx)), max(1, round(selection.h * sy)))
+    area = area.intersected(Rect(0, 0, image.get_width(), image.get_height()))
+    out = crop(image, area)
     if marks:
-        painter = QPainter(out)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        painter.translate(-crop.x(), -crop.y())
-        painter.scale(sx, sy)
-        painter.setClipRect(selection)
+        cr = cairo.Context(out)
+        cr.translate(-area.x, -area.y)
+        cr.scale(sx, sy)
+        cr.rectangle(selection.x, selection.y, selection.w, selection.h)
+        cr.clip()
         for mark in marks:
-            draw_mark(painter, mark)
-        painter.end()
+            draw_mark(cr, mark)
+        out.flush()
     return out
 
 
-class Toolbar(QFrame):
-    STYLE = """
-        QFrame#toolbar { background: #1f222a; border: 1px solid #5a6069; border-radius: 7px; }
-        QToolButton { background: transparent; border: none; border-radius: 5px; padding: 0; }
-        QToolButton:hover { background: #3a3f49; }
-        QToolButton:checked { background: #3a6cd6; }
-        QToolButton#closeBtn:hover { background: #b8373b; }
-        QFrame#separator { background: #4a505a; }
-    """
+def copy_image_to_clipboard(image: cairo.ImageSurface) -> None:
+    clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    clipboard.set_image(pixbuf_from_surface(image))
+    clipboard.store()  # Hand it to the desktop's clipboard manager, so it outlives the capture.
 
+
+def copy_text_to_clipboard(text: str) -> None:
+    clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    clipboard.set_text(text, -1)
+    clipboard.store()
+
+
+# ----- toolbar -----
+_CSS = b"""
+#dshot-toolbar { background-color: #1f222a; border: 1px solid #5a6069; border-radius: 7px; padding: 3px; }
+#dshot-toolbar button { background: transparent; background-image: none; border: none; box-shadow: none;
+    outline: none; border-radius: 5px; padding: 0; margin: 0; min-width: 30px; min-height: 30px;
+    -gtk-icon-shadow: none; text-shadow: none; }
+#dshot-toolbar button:hover { background-color: #3a3f49; }
+#dshot-toolbar button:checked { background-color: #3a6cd6; }
+#dshot-toolbar button.close:hover { background-color: #b8373b; }
+#dshot-toolbar .separator-line { background-color: #4a505a; min-width: 1px; min-height: 18px; }
+"""
+_css_installed = False
+
+
+def _install_css() -> None:
+    global _css_installed
+    screen = Gdk.Screen.get_default()
+    if _css_installed or screen is None:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_data(_CSS)
+    Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    _css_installed = True
+
+
+class Toolbar(Gtk.Box):
     def __init__(self, overlay: "OverlayWindow"):
-        super().__init__(overlay)
-        self.setObjectName("toolbar")
-        self.setStyleSheet(self.STYLE)
-        self.setCursor(Qt.CursorShape.ArrowCursor)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(3, 3, 3, 3)
-        layout.setSpacing(2)
-        self._layout = layout
-        self.modes = QButtonGroup(self)
-        self.modes.setExclusive(True)
-        self.mode_buttons: dict[Tool, QToolButton] = {}
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        _install_css()
+        self.overlay = overlay
+        self.set_name("dshot-toolbar")
+        self.set_halign(Gtk.Align.START)
+        self.set_valign(Gtk.Align.START)
+        self.set_no_show_all(True)  # Shown only once a region is selected.
+        self._updating = False
+        self.mode_buttons: dict[Tool, Gtk.ToggleButton] = {}
         for tool, icon, tip in ((Tool.RECTANGLE, icons.RECTANGLE, "Rectangle"), (Tool.ARROW, icons.ARROW, "Arrow"),
                                 (Tool.PEN, icons.PEN, "Pen"), (Tool.TEXT, icons.TEXT, "Text")):
-            button = self._button(icons.stroke_icon(icon), tip, lambda _=False, t=tool: overlay.set_tool(t))
-            button.setCheckable(True)
-            self.modes.addButton(button)
+            button = self._add(Gtk.ToggleButton(), icons.stroke_icon(icon), tip)
+            button.connect("toggled", self._on_mode, tool)
             self.mode_buttons[tool] = button
         self.color_button = self._button(icons.color_icon(overlay.color), "Color", overlay.next_color)
         self._separator()
@@ -159,225 +207,322 @@ class Toolbar(QFrame):
         self._button(icons.stroke_icon(icons.COPY), "Copy image (Ctrl+C)", overlay.copy_image)
         self._button(icons.stroke_icon(icons.SAVE), "Save as PNG (Ctrl+S)", overlay.save_image)
         self._separator()
-        close_btn = self._button(icons.stroke_icon(icons.CLOSE), "Close (Esc)", overlay.session.close)
-        close_btn.setObjectName("closeBtn")  # Red hover, like the Windows build.
-        self.adjustSize()
-        self.hide()
+        close = self._button(icons.stroke_icon(icons.CLOSE), "Close (Esc)", overlay.session.close)
+        close.get_style_context().add_class("close")  # Red hover, like the Windows build.
 
-    def _button(self, icon, tip, slot) -> QToolButton:
-        button = QToolButton(self)
-        button.setIcon(icon)
-        button.setToolTip(tip)
-        button.setFixedSize(30, 30)
-        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        button.clicked.connect(slot)
-        self._layout.addWidget(button)
+    def _add(self, button: Gtk.Button, surface: cairo.ImageSurface, tip: str) -> Gtk.Button:
+        button.add(Gtk.Image.new_from_surface(surface))
+        button.set_tooltip_text(tip)
+        button.set_relief(Gtk.ReliefStyle.NONE)
+        button.set_can_focus(False)
+        button.set_focus_on_click(False)
+        button.set_size_request(30, 30)
+        self.pack_start(button, False, False, 0)
+        button.show_all()
+        return button
+
+    def _button(self, surface: cairo.ImageSurface, tip: str, action: Callable[[], None]) -> Gtk.Button:
+        button = self._add(Gtk.Button(), surface, tip)
+        button.connect("clicked", lambda _b: action())
         return button
 
     def _separator(self) -> None:
-        line = QFrame(self)
-        line.setObjectName("separator")
-        line.setFixedSize(1, 18)
-        self._layout.addSpacing(3)
-        self._layout.addWidget(line)
-        self._layout.addSpacing(3)
+        line = Gtk.Box()
+        line.get_style_context().add_class("separator-line")
+        line.set_size_request(1, 18)
+        line.set_valign(Gtk.Align.CENTER)
+        line.set_margin_start(3)
+        line.set_margin_end(3)
+        self.pack_start(line, False, False, 0)
+        line.show()
+
+    def set_color(self, rgb: Color) -> None:
+        image = self.color_button.get_child()
+        image.set_from_surface(icons.color_icon(rgb))
+
+    def set_mode(self, tool: Tool) -> None:
+        self._updating = True
+        for t, button in self.mode_buttons.items():
+            button.set_active(t is tool)
+        self._updating = False
+
+    def _on_mode(self, _button: Gtk.ToggleButton, tool: Tool) -> None:
+        if not self._updating:
+            self.overlay.set_tool(tool)
+
+    def natural_size(self) -> tuple[int, int]:
+        _, natural = self.get_preferred_size()
+        return natural.width, natural.height
 
 
-class OverlayWindow(QWidget):
+# ----- overlay -----
+class OverlayWindow(Gtk.Window):
     def __init__(self, session: "CaptureSession", shot: ScreenShot):
-        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
-                         | Qt.WindowType.Tool)
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, title="dshot")
         self.session = session
         self.shot = shot
-        self.setWindowTitle("dshot")
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        # paintEvent covers every pixel with the screenshot, so Qt need not clear the area first.
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.CrossCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setScreen(shot.screen)
-        self.setGeometry(shot.geometry)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        g = shot.geometry
+        self.set_default_size(int(g.w), int(g.h))
+        self.move(int(g.x), int(g.y))
+
+        self.area = Gtk.DrawingArea()
+        self.area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                             | Gdk.EventMask.POINTER_MOTION_MASK)
+        self.area.connect("draw", self._on_draw)
+        self.area.connect("button-press-event", self._on_button_press)
+        self.area.connect("button-release-event", self._on_button_release)
+        self.area.connect("motion-notify-event", self._on_motion)
+        layer = Gtk.Overlay()
+        layer.add(self.area)
 
         self.tool = Tool.SELECT
         self.color_index = 0
-        self.selection = QRectF()
+        self.selection = Rect()
         self.marks: list[Mark] = []
-        self._drag_start: QPointF | None = None
+        self._drag_start: Point | None = None
         self._active: Mark | None = None
         self._editing: Mark | None = None
         self._busy = False
         self._resize_handle = -1       # 0..7 while dragging a resize handle, else -1.
-        self._resize_origin = QRectF()
-        self._ocr_job: "OcrJob | None" = None
+        self._resize_origin = Rect()
+        self._ocr_job: OcrJob | None = None
+        self._cursor_name = "crosshair"
+
         self.toolbar = Toolbar(self)
+        layer.add_overlay(self.toolbar)
+        self.add(layer)
+
+        # Input method: typed text, including accents from dead keys (á, ñ, ü...).
+        self.im = Gtk.IMMulticontext()
+        self.im.connect("commit", self._on_im_commit)
+        self.connect("realize", self._on_realize)
+        self.connect("map-event", lambda *_: self.session.on_overlay_mapped(self))
+        self.connect("key-press-event", self._on_key_press)
+        self.connect("delete-event", self._on_delete)
 
     # ----- state -----
     @property
-    def color(self) -> QColor:
+    def color(self) -> Color:
         return PALETTE[self.color_index]
 
     @property
     def has_selection(self) -> bool:
         return self.tool is not Tool.SELECT
 
+    def view_size(self) -> tuple[float, float]:
+        """Logical size the screenshot is shown at: the window's real size once it has one."""
+        w, h = self.area.get_allocated_width(), self.area.get_allocated_height()
+        if w > 1 and h > 1:
+            return float(w), float(h)
+        return self.shot.geometry.w, self.shot.geometry.h
+
     def set_tool(self, tool: Tool) -> None:
         self.commit_text()
         self.tool = tool
         if tool in self.toolbar.mode_buttons:
-            self.toolbar.mode_buttons[tool].setChecked(True)
+            self.toolbar.set_mode(tool)
 
     def next_color(self) -> None:
         self.color_index = (self.color_index + 1) % len(PALETTE)
-        self.toolbar.color_button.setIcon(icons.color_icon(self.color))
+        self.toolbar.set_color(self.color)
         if self._editing:
             self._editing.color = self.color
-            self.update()
+            self.area.queue_draw()
 
     def clear_selection(self) -> None:
         self.commit_text()
         self.tool = Tool.SELECT
-        self.selection = QRectF()
+        self.selection = Rect()
         self.marks.clear()
         self.toolbar.hide()
-        self.update()
+        self.area.queue_draw()
 
     def undo(self) -> None:
         if self._editing:
             return
         if self.marks:
             self.marks.pop()
-            self.update()
+            self.area.queue_draw()
 
     # ----- text -----
-    def begin_text(self, pos: QPointF) -> None:
+    def begin_text(self, pos: Point) -> None:
         self._editing = Mark(Tool.TEXT, self.color, [pos], "")
-        self.update()
+        self.im.reset()
+        self.im.focus_in()
+        self.area.queue_draw()
 
     def commit_text(self) -> None:
         if self._editing is None:
             return
         mark, self._editing = self._editing, None
+        self.im.focus_out()
         if mark.text.strip():
             mark.text = mark.text.rstrip()
             self.marks.append(mark)
-        self.update()
+        self.area.queue_draw()
+
+    def _on_im_commit(self, _im, text: str) -> None:
+        if self._editing is not None and text.isprintable():
+            self._editing.text += text
+            self.area.queue_draw()
 
     # ----- painting -----
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        # Blit only the dirty region of the screenshot (mapped widget->image), not the whole screen.
-        sx = self.shot.image.width() / max(1, self.width())
-        sy = self.shot.image.height() / max(1, self.height())
-        dirty = QRectF(event.rect())
-        src = QRectF(dirty.x() * sx, dirty.y() * sy, dirty.width() * sx, dirty.height() * sy)
-        painter.drawImage(dirty, self.shot.image, src)
-        dim = QPainterPath()
-        dim.setFillRule(Qt.FillRule.OddEvenFill)
-        dim.addRect(QRectF(self.rect()))
-        if not self.selection.isEmpty():
-            dim.addRect(self.selection)
-        painter.fillPath(dim, DIM)
-        if self.selection.isEmpty():
+    def _on_draw(self, _area, cr: cairo.Context) -> bool:
+        self.paint(cr)
+        return False
+
+    def paint(self, cr: cairo.Context) -> None:
+        vw, vh = self.view_size()
+        image = self.shot.image
+        sx = image.get_width() / vw
+        sy = image.get_height() / vh
+        # GTK already clips to the dirty area, so this blits only what changed.
+        cr.save()
+        cr.scale(1 / sx, 1 / sy)
+        cr.set_source_surface(image, 0, 0)
+        scale = self.get_scale_factor()
+        exact = abs(sx - scale) < 1e-6 and abs(sy - scale) < 1e-6  # One image pixel per screen pixel.
+        cr.get_source().set_filter(cairo.FILTER_FAST if exact else cairo.FILTER_GOOD)
+        cr.paint()
+        cr.restore()
+
+        sel = self.selection
+        cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+        cr.rectangle(0, 0, vw, vh)
+        if not sel.is_empty():
+            cr.rectangle(sel.x, sel.y, sel.w, sel.h)
+        cr.set_source_rgba(0, 0, 0, DIM_ALPHA)
+        cr.fill()
+        cr.set_fill_rule(cairo.FILL_RULE_WINDING)
+        if sel.is_empty():
             return
 
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        painter.save()
-        painter.setClipRect(self.selection)
+        cr.save()
+        cr.rectangle(sel.x, sel.y, sel.w, sel.h)
+        cr.clip()
         for mark in self.marks + ([self._active] if self._active else []):
-            draw_mark(painter, mark)
+            draw_mark(cr, mark)
         if self._editing:
-            draw_mark(painter, self._editing)
-        painter.restore()
+            draw_mark(cr, self._editing)
+        cr.restore()
 
         # Lightshot-style border: white outer line, dark inner line, readable on any content.
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        outer = self.selection.toAlignedRect()
-        painter.setPen(QPen(QColor("white"), 1))
-        painter.drawRect(outer.adjusted(0, 0, -1, -1))
-        painter.setPen(QPen(QColor(0, 0, 0, 140), 1))
-        painter.drawRect(outer.adjusted(1, 1, -2, -2))
+        cr.set_line_width(1)
+        outer = sel.aligned()
+        cr.set_source_rgb(1, 1, 1)
+        cr.rectangle(outer.x + 0.5, outer.y + 0.5, outer.w - 1, outer.h - 1)
+        cr.stroke()
+        cr.set_source_rgba(0, 0, 0, 140 / 255)
+        cr.rectangle(outer.x + 1.5, outer.y + 1.5, outer.w - 3, outer.h - 3)
+        cr.stroke()
 
         # Size badge (W × H in captured pixels) inside the selection, like the Windows build.
-        if self.selection.width() >= 70 and self.selection.height() >= 28:
-            pw = max(1, round(self.selection.width() * sx))
-            ph = max(1, round(self.selection.height() * sy))
-            label = f"{pw} × {ph}"
-            font = QFont()
-            font.setPixelSize(11)
-            font.setBold(True)
-            painter.setFont(font)
-            fm = QFontMetricsF(font)
-            badge = QRectF(self.selection.left() + 6, self.selection.top() + 6,
-                           fm.horizontalAdvance(label) + 12, fm.height() + 4)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setPen(QPen(QColor(255, 255, 255, 140), 1))
-            painter.setBrush(QColor(24, 27, 34, 205))
-            painter.drawRoundedRect(badge, 4, 4)
-            painter.setPen(QColor("white"))
-            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        if sel.w >= 70 and sel.h >= 28:
+            label = f"{max(1, round(sel.w * sx))} × {max(1, round(sel.h * sy))}"
+            layout = text_layout(label, cr, pixel_size=11)
+            tw, th = layout.get_pixel_size()
+            bx, by, bw, bh = sel.x + 6, sel.y + 6, tw + 12, th + 4
+            _rounded_rect(cr, bx + 0.5, by + 0.5, bw, bh, 4)
+            cr.set_source_rgba(24 / 255, 27 / 255, 34 / 255, 205 / 255)
+            cr.fill_preserve()
+            cr.set_source_rgba(1, 1, 1, 140 / 255)
+            cr.stroke()
+            cr.set_source_rgb(1, 1, 1)
+            cr.move_to(bx + 0.5 + (bw - tw) / 2, by + 0.5 + (bh - th) / 2)
+            PangoCairo.show_layout(cr, layout)
 
         # Eight resize handles once a region exists (not while still rubber-banding the first drag).
         if self.has_selection:
-            painter.setPen(QPen(QColor(0, 0, 0, 200), 1))
-            painter.setBrush(QColor("white"))
-            for pt in self._handle_centers():
-                painter.drawRect(QRectF(pt.x() - 3.5, pt.y() - 3.5, 7, 7))
+            for x, y in self._handle_centers():
+                cr.rectangle(round(x) - 3, round(y) - 3, 7, 7)
+                cr.set_source_rgb(1, 1, 1)
+                cr.fill_preserve()
+                cr.set_source_rgba(0, 0, 0, 200 / 255)
+                cr.stroke()
 
         if self._editing:
-            # Dashed box and caret around the text being typed.
-            bounds = text_bounds(self._editing).adjusted(-3, -2, 3, 2)
-            # Two-tone dashes stay visible on light and dark content.
-            painter.setPen(QPen(QColor(255, 255, 255, 190), 1))
-            painter.drawRect(bounds)
-            painter.setPen(QPen(QColor(0, 0, 0, 170), 1, Qt.PenStyle.DashLine))
-            painter.drawRect(bounds)
-            metrics = QFontMetricsF(text_font())
-            lines = self._editing.text.split("\n")
-            origin = self._editing.points[0]
-            caret_x = origin.x() + metrics.horizontalAdvance(lines[-1]) + 1
-            caret_y = origin.y() + (len(lines) - 1) * metrics.lineSpacing()
-            painter.setPen(QPen(self._editing.color, 1.5))
-            painter.drawLine(QPointF(caret_x, caret_y + 2), QPointF(caret_x, caret_y + metrics.height() - 2))
+            # Dashed box and caret around the text being typed; two tones stay visible on any content.
+            b = text_bounds(self._editing).adjusted(-3, -2, 3, 2)
+            cr.rectangle(b.x, b.y, b.w, b.h)
+            cr.set_source_rgba(1, 1, 1, 190 / 255)
+            cr.stroke_preserve()
+            cr.set_dash([4, 2])
+            cr.set_source_rgba(0, 0, 0, 170 / 255)
+            cr.stroke()
+            cr.set_dash([])
+            layout = text_layout(self._editing.text)
+            caret = layout.index_to_pos(len(self._editing.text.encode()))
+            ox, oy = self._editing.points[0]
+            cx = ox + caret.x / Pango.SCALE + 1
+            cy = oy + caret.y / Pango.SCALE
+            cr.set_source_rgb(*self._editing.color)
+            cr.set_line_width(1.5)
+            cr.move_to(cx, cy + 2)
+            cr.line_to(cx, cy + caret.height / Pango.SCALE - 2)
+            cr.stroke()
+
+    def queue_area(self, area: Rect) -> None:
+        self.area.queue_draw_area(int(area.x), int(area.y), int(area.w), int(area.h))
+
+    def update_area(self, area: Rect) -> None:
+        """Repaints only around `area` (plus the selection border), not the whole screen, while dragging."""
+        self.queue_area(area.aligned().adjusted(-2, -2, 2, 2))
 
     # ----- resize handles -----
-    def _handle_centers(self) -> list[QPointF]:
+    def _handle_centers(self) -> list[Point]:
         """Centers of the 8 handles: NW, N, NE, E, SE, S, SW, W."""
         r = self.selection
-        mx, my = (r.left() + r.right()) / 2, (r.top() + r.bottom()) / 2
-        return [QPointF(r.left(), r.top()), QPointF(mx, r.top()), QPointF(r.right(), r.top()),
-                QPointF(r.right(), my), QPointF(r.right(), r.bottom()), QPointF(mx, r.bottom()),
-                QPointF(r.left(), r.bottom()), QPointF(r.left(), my)]
+        mx, my = r.x + r.w / 2, r.y + r.h / 2
+        return [(r.x, r.y), (mx, r.y), (r.right, r.y), (r.right, my),
+                (r.right, r.bottom), (mx, r.bottom), (r.x, r.bottom), (r.x, my)]
 
-    def _hit_handle(self, pos: QPointF) -> int:
-        if not self.has_selection or self.selection.isEmpty():
+    def _hit_handle(self, pos: Point) -> int:
+        if not self.has_selection or self.selection.is_empty():
             return -1
-        for i, pt in enumerate(self._handle_centers()):
-            if abs(pos.x() - pt.x()) <= 7 and abs(pos.y() - pt.y()) <= 7:
+        for i, (x, y) in enumerate(self._handle_centers()):
+            if abs(pos[0] - x) <= 7 and abs(pos[1] - y) <= 7:
                 return i
         return -1
 
     @staticmethod
-    def _handle_cursor(handle: int) -> Qt.CursorShape:
-        if handle in (0, 4):
-            return Qt.CursorShape.SizeFDiagCursor
-        if handle in (2, 6):
-            return Qt.CursorShape.SizeBDiagCursor
-        if handle in (1, 5):
-            return Qt.CursorShape.SizeVerCursor
-        if handle in (3, 7):
-            return Qt.CursorShape.SizeHorCursor
-        return Qt.CursorShape.CrossCursor
+    def _handle_cursor(handle: int) -> str:
+        return {0: "nwse-resize", 4: "nwse-resize", 2: "nesw-resize", 6: "nesw-resize",
+                1: "ns-resize", 5: "ns-resize", 3: "ew-resize", 7: "ew-resize"}.get(handle, "crosshair")
+
+    def set_cursor(self, name: str) -> None:
+        if name == self._cursor_name:
+            return
+        self._cursor_name = name
+        self._apply_cursor()
+
+    def _apply_cursor(self) -> None:
+        window = self.area.get_window()
+        if window is not None:
+            window.set_cursor(Gdk.Cursor.new_from_name(window.get_display(), self._cursor_name))
 
     # ----- mouse -----
-    def mousePressEvent(self, event) -> None:
+    def _on_button_press(self, _area, event) -> bool:
+        if event.type == Gdk.EventType.BUTTON_PRESS:  # Ignore the extra double/triple-click events.
+            self.press(event.x, event.y, event.button)
+        return True
+
+    def _on_motion(self, _area, event) -> bool:
+        self.motion(event.x, event.y)
+        return True
+
+    def _on_button_release(self, _area, event) -> bool:
+        self.release(event.x, event.y, event.button)
+        return True
+
+    def press(self, x: float, y: float, button: int) -> None:
         if self._busy:
             return
         # Right click clears the selection, or closes the capture if there is none (Lightshot-style).
-        if event.button() == Qt.MouseButton.RightButton:
+        if button == 3:
             if self._editing:
                 self.commit_text()
             elif self.has_selection:
@@ -385,25 +530,25 @@ class OverlayWindow(QWidget):
             else:
                 self.session.close()
             return
-        if event.button() != Qt.MouseButton.LeftButton:
+        if button != 1:
             return
-        pos = event.position()
+        pos = (x, y)
         # Clicking anywhere outside the text being typed finishes it, as in Lightshot.
         self.commit_text()
         if self.has_selection:
             handle = self._hit_handle(pos)
             if handle >= 0:  # Grab a handle to resize the existing region.
                 self._resize_handle = handle
-                self._resize_origin = QRectF(self.selection)
+                self._resize_origin = self.selection
                 self._drag_start = pos
                 self.toolbar.hide()
                 return
         if self.tool is Tool.SELECT:
             self.session.start_selection(self)
             self._drag_start = pos
-            self.selection = QRectF(pos, pos)
+            self.selection = Rect(x, y, 0, 0)
             self.toolbar.hide()
-            self.update()
+            self.area.queue_draw()
             return
         if not self.selection.contains(pos):
             return
@@ -413,25 +558,26 @@ class OverlayWindow(QWidget):
         self._drag_start = pos
         self._active = Mark(self.tool, self.color, [pos, pos] if self.tool is not Tool.PEN else [pos])
 
-    def mouseMoveEvent(self, event) -> None:
-        pos = event.position()
+    def motion(self, x: float, y: float) -> None:
+        pos = (x, y)
         if self._drag_start is None:
             # Idle: hint the cursor (resize over a handle, I-beam for text, else crosshair).
             if not self._busy:
                 handle = self._hit_handle(pos)
                 if handle >= 0:
-                    self.setCursor(self._handle_cursor(handle))
+                    self.set_cursor(self._handle_cursor(handle))
                 elif self.tool is Tool.TEXT and self.selection.contains(pos):
-                    self.setCursor(Qt.CursorShape.IBeamCursor)
+                    self.set_cursor("text")
                 else:
-                    self.setCursor(Qt.CursorShape.CrossCursor)
+                    self.set_cursor("crosshair")
             return
+        vw, vh = self.view_size()
         if self._resize_handle >= 0:
-            previous = QRectF(self.selection)
-            px = min(max(pos.x(), 0.0), float(self.width()))
-            py = min(max(pos.y(), 0.0), float(self.height()))
+            previous = self.selection
+            px = min(max(x, 0.0), vw)
+            py = min(max(y, 0.0), vh)
             o = self._resize_origin
-            left, top, right, bottom = o.left(), o.top(), o.right(), o.bottom()
+            left, top, right, bottom = o.x, o.y, o.right, o.bottom
             if self._resize_handle in (0, 6, 7):
                 left = min(px, right - MIN_SELECTION)
             if self._resize_handle in (2, 3, 4):
@@ -440,209 +586,325 @@ class OverlayWindow(QWidget):
                 top = min(py, bottom - MIN_SELECTION)
             if self._resize_handle in (4, 5, 6):
                 bottom = max(py, top + MIN_SELECTION)
-            self.selection = QRectF(left, top, right - left, bottom - top)
+            self.selection = Rect(left, top, right - left, bottom - top)
             self.update_area(previous.united(self.selection).adjusted(-6, -6, 6, 6))
             return
         if self.tool is Tool.SELECT:
             previous = self.selection
-            self.selection = normalized(self._drag_start, pos).intersected(QRectF(self.rect()))
+            self.selection = Rect.from_points(self._drag_start, pos).intersected(Rect(0, 0, vw, vh))
             self.update_area(previous.united(self.selection))
         elif self._active:
-            pos = QPointF(min(max(pos.x(), self.selection.left()), self.selection.right()),
-                          min(max(pos.y(), self.selection.top()), self.selection.bottom()))
+            s = self.selection
+            pos = (min(max(x, s.x), s.right), min(max(y, s.y), s.bottom))
             if self._active.tool is Tool.PEN:
                 # Skip points closer than ~1.5 px: fewer points, same stroke.
-                if QLineF(self._active.points[-1], pos).length() >= 1.5:
+                last = self._active.points[-1]
+                if math.hypot(pos[0] - last[0], pos[1] - last[1]) >= 1.5:
                     self._active.points.append(pos)
             else:
                 self._active.points[-1] = pos
-            self.update_area(self.selection)  # Marks are clipped to the selection.
+            self.update_area(s)  # Marks are clipped to the selection.
 
-    def update_area(self, area: QRectF) -> None:
-        """Repaints only around `area` (plus the selection border), not the whole screen, while dragging."""
-        self.update(area.toAlignedRect().adjusted(-2, -2, 2, 2))
-
-    def mouseReleaseEvent(self, event) -> None:
-        if self._drag_start is None or event.button() != Qt.MouseButton.LeftButton:
+    def release(self, x: float, y: float, button: int) -> None:
+        if self._drag_start is None or button != 1:
             return
         self._drag_start = None
         if self._resize_handle >= 0:
             self._resize_handle = -1
             self.place_toolbar()
-            self.update()
+            self.area.queue_draw()
             return
         if self.tool is Tool.SELECT:
-            if self.selection.width() < MIN_SELECTION or self.selection.height() < MIN_SELECTION:
-                self.selection = QRectF()
-                self.update()
+            if self.selection.w < MIN_SELECTION or self.selection.h < MIN_SELECTION:
+                self.selection = Rect()
+                self.area.queue_draw()
                 return
             self.set_tool(Tool.RECTANGLE)  # Once a region is chosen, dragging inside it draws.
             self.place_toolbar()
         elif self._active:
             self.marks.append(self._active)
             self._active = None
-        self.update()
+        self.area.queue_draw()
 
     def place_toolbar(self) -> None:
-        bar = self.toolbar
-        bar.adjustSize()
-        x = min(max(self.selection.left(), 0), max(0, self.width() - bar.width()))
-        y = self.selection.bottom() + 9
-        if y + bar.height() > self.height():
-            y = self.selection.top() - bar.height() - 9
+        bw, bh = self.toolbar.natural_size()
+        vw, vh = self.view_size()
+        s = self.selection
+        x = min(max(s.x, 0), max(0, vw - bw))
+        y = s.bottom + 9
+        if y + bh > vh:
+            y = s.y - bh - 9
         if y < 0:  # No room above or below: put it inside the selection.
-            y = self.selection.bottom() - bar.height() - 9
-        bar.move(round(x), round(max(0, y)))
-        bar.show()
-        bar.raise_()
+            y = s.bottom - bh - 9
+        self.toolbar.set_margin_start(round(x))
+        self.toolbar.set_margin_top(round(max(0, y)))
+        self.toolbar.show()
 
     # ----- keyboard -----
-    def keyPressEvent(self, event) -> None:
-        key, mods = event.key(), event.modifiers()
-        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
-        if key == Qt.Key.Key_Escape:
+    def _on_key_press(self, _window, event) -> bool:
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        return self.key(event.keyval, ctrl, event)
+
+    def key(self, keyval: int, ctrl: bool = False, event=None, text: str | None = None) -> bool:
+        if keyval == Gdk.KEY_Escape:
             # First Esc finishes the text being typed; the next one closes the capture.
             if self._editing:
                 self.commit_text()
             else:
                 self.session.close()
-            return
+            return True
         if self._busy:
-            return
-        if ctrl and self.has_selection:
-            if key == Qt.Key.Key_C:
+            return True
+        if ctrl:
+            if not self.has_selection:
+                return True
+            lower = Gdk.keyval_to_lower(keyval)
+            if lower == Gdk.KEY_c:
                 self.copy_image()
-            elif key == Qt.Key.Key_S:
+            elif lower == Gdk.KEY_s:
                 self.save_image()
-            elif key == Qt.Key.Key_Z:
+            elif lower == Gdk.KEY_z:
                 self.undo()
-            elif key == Qt.Key.Key_V and self._editing:
-                pasted = QGuiApplication.clipboard().text().replace("\r\n", "\n").replace("\r", "\n")
-                self._editing.text += pasted
-                self.update()
-            return
-        if self._editing:
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                self._editing.text += "\n"
-            elif key == Qt.Key.Key_Backspace:
-                self._editing.text = self._editing.text[:-1]
-            elif event.text() and event.text().isprintable():
-                self._editing.text += event.text()
-            self.update()
+            elif lower == Gdk.KEY_v and self._editing:
+                pasted = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text() or ""
+                self._editing.text += pasted.replace("\r\n", "\n").replace("\r", "\n")
+                self.area.queue_draw()
+            return True
+        if not self._editing:
+            return False
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self._editing.text += "\n"
+        elif keyval == Gdk.KEY_BackSpace:
+            self._editing.text = self._editing.text[:-1]
+        elif event is not None and self.im.filter_keypress(event):
+            return True  # The input method delivers the text through "commit".
+        else:
+            if text is None:
+                code = Gdk.keyval_to_unicode(keyval)
+                text = chr(code) if code else ""
+            if text and text.isprintable():
+                self._editing.text += text
+        self.area.queue_draw()
+        return True
 
     # ----- actions -----
-    def composed(self, annotations: bool = True) -> QImage:
+    def composed(self, annotations: bool = True) -> cairo.ImageSurface:
         self.commit_text()
-        return compose(self.shot.image, self.size(), self.selection, self.marks if annotations else None)
+        return compose(self.shot.image, self.view_size(), self.selection, self.marks if annotations else None)
 
     def copy_image(self) -> None:
         if not self.has_selection or self._busy:
             return
-        QGuiApplication.clipboard().setImage(self.composed())
+        copy_image_to_clipboard(self.composed())
         self.session.close()
 
     def save_image(self) -> None:
         if not self.has_selection or self._busy:
             return
         image = self.composed()
-        pictures = Path.home() / "Pictures"
-        default = (pictures if pictures.is_dir() else Path.home()) / f"dshot_{datetime.now():%Y%m%d_%H%M%S}.png"
-        # Hide the fullscreen overlay so the file dialog is never stuck behind it.
+        pictures = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
+        folder = pictures if pictures and Path(pictures).is_dir() else str(Path.home())
+        # Hide the full-screen overlay so the file dialog is never stuck behind it.
         self.session.hide()
-        path, _ = QFileDialog.getSaveFileName(None, "Save screenshot", str(default), "PNG image (*.png)")
-        if not path:
+        dialog = Gtk.FileChooserDialog(title="Save screenshot", action=Gtk.FileChooserAction.SAVE)
+        dialog.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Save", Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+        dialog.set_do_overwrite_confirmation(True)
+        dialog.set_current_folder(folder)
+        dialog.set_current_name(f"dshot_{datetime.now():%Y%m%d_%H%M%S}.png")
+        png = Gtk.FileFilter()
+        png.set_name("PNG image")
+        png.add_pattern("*.png")
+        png.add_pattern("*.PNG")
+        dialog.add_filter(png)
+        dialog.set_keep_above(True)
+        response = dialog.run()
+        path = dialog.get_filename()
+        dialog.destroy()
+        if response != Gtk.ResponseType.ACCEPT or not path:
             self.session.show()
             return
         if not path.lower().endswith(".png"):
             path += ".png"
-        if image.save(path, "PNG"):
-            self.session.close()
-        else:
+        try:
+            image.write_to_png(path)
+        except (cairo.Error, OSError) as exc:
             self.session.show()
-            QMessageBox.warning(self, "dshot", f"Could not save {path}.")
+            self.session.message(self, Gtk.MessageType.WARNING, f"Could not save {path}: {exc}")
+            return
+        self.session.close()
 
     def extract_text(self) -> None:
         if not self.has_selection or self._busy:
             return
         self._busy = True
-        self.setCursor(Qt.CursorShape.WaitCursor)
-        self._ocr_job = OcrJob(self.composed(annotations=False), self)
-        self._ocr_job.finished.connect(self._ocr_done)
-        self._ocr_job.failed.connect(self._ocr_failed)
+        self.set_cursor("wait")
+        self._ocr_job = OcrJob(self.composed(annotations=False), self._ocr_done, self._ocr_failed)
         self._ocr_job.start()
 
-    def _ocr_done(self, text: str) -> None:
+    def _ocr_finished(self) -> None:
         self._busy = False
         self._ocr_job = None
-        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.set_cursor("crosshair")
+
+    def _ocr_done(self, text: str) -> None:
+        self._ocr_finished()
         if not text:
-            QMessageBox.information(self, "dshot", "No text found. Try a larger region or text with better contrast.")
+            self.session.message(self, Gtk.MessageType.INFO,
+                                 "No text found. Try a larger region or text with better contrast.")
             return
-        QGuiApplication.clipboard().setText(text)
+        copy_text_to_clipboard(text)
         self.session.notify("Text copied", text if len(text) <= 120 else text[:117] + "...")
         self.session.close()
 
     def _ocr_failed(self, message: str) -> None:
-        self._busy = False
-        self._ocr_job = None
-        self.setCursor(Qt.CursorShape.CrossCursor)
-        QMessageBox.warning(self, "dshot", f"Text recognition failed: {message}")
+        self._ocr_finished()
+        self.session.message(self, Gtk.MessageType.WARNING, f"Text recognition failed: {message}")
 
-    def closeEvent(self, event) -> None:
-        # Stop a running OCR so its QProcess is not torn down mid-recognition when the overlay goes away.
+    # ----- window -----
+    def _on_realize(self, _window) -> None:
+        self.im.set_client_window(self.get_window())
+        self._apply_cursor()
+
+    def _on_delete(self, *_args) -> bool:
+        self.session.close()
+        return True
+
+    def shutdown(self) -> None:
+        # Stop a running OCR so Tesseract is not left running when the overlay goes away.
         if self._ocr_job is not None:
             self._ocr_job.cancel()
             self._ocr_job = None
-        super().closeEvent(event)
+        self.im.set_client_window(None)
 
 
-class CaptureSession(QObject):
-    """One capture: an overlay per screen; a selection lives on a single screen at a time."""
+def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
 
-    finished = Signal()
-    notification = Signal(str, str)
 
-    def __init__(self, shots: list[ScreenShot]):
-        super().__init__()
+class CaptureSession:
+    """One capture: an overlay per monitor; a selection lives on a single monitor at a time."""
+
+    def __init__(self, shots: list[ScreenShot], on_finished: Callable[[], None] | None = None,
+                 on_notify: Callable[[str, str], None] | None = None):
+        self.on_finished = on_finished
+        self.on_notify = on_notify
         self.overlays = [OverlayWindow(self, shot) for shot in shots]
+        self._keyboard_owner: OverlayWindow | None = None
+        self._grab_retry = 0
+        self._grabbed = False
         self._closed = False
 
     def show(self) -> None:
+        screen = Gdk.Screen.get_default()
         for overlay in self.overlays:
-            # Pin each overlay to its own screen before showing it: on some X11/Wayland setups
-            # showFullScreen() otherwise lands every window on the primary screen.
-            overlay.winId()
-            handle = overlay.windowHandle()
-            if handle is not None:
-                handle.setScreen(overlay.shot.screen)
-            overlay.setGeometry(overlay.shot.geometry)
-            overlay.showFullScreen()
-        # Focus the screen under the mouse so keyboard shortcuts work straight away.
-        target = next((o for o in self.overlays if o.geometry().contains(QCursor.pos())), self.overlays[0])
-        target.activateWindow()
-        target.raise_()
-        target.setFocus()
+            overlay.show_all()  # The toolbar stays hidden (no_show_all) until a region is selected.
+            overlay.fullscreen_on_monitor(screen, overlay.shot.monitor)
+        # Give the keyboard to the monitor under the mouse so shortcuts work straight away.
+        self.activate(self._overlay_under_pointer() or self.overlays[0])
 
     def hide(self) -> None:
+        self.release_keyboard()
         for overlay in self.overlays:
             overlay.hide()
 
+    def _overlay_under_pointer(self) -> OverlayWindow | None:
+        display = Gdk.Display.get_default()
+        seat = display.get_default_seat() if display else None
+        if seat is None or seat.get_pointer() is None:
+            return None
+        _, x, y = seat.get_pointer().get_position()
+        monitor = display.get_monitor_at_point(x, y)
+        for overlay in self.overlays:
+            if display.get_monitor(overlay.shot.monitor) == monitor:
+                return overlay
+        return None
+
+    def activate(self, overlay: OverlayWindow) -> None:
+        self._keyboard_owner = overlay
+        window = overlay.get_window()
+        if window is not None:
+            overlay.present_with_time(_server_time(window))
+        self._try_grab()
+
+    def on_overlay_mapped(self, overlay: OverlayWindow) -> bool:
+        if overlay is self._keyboard_owner and not self._grabbed:
+            overlay.present_with_time(_server_time(overlay.get_window()))
+            self._try_grab()
+        return False
+
+    def _try_grab(self) -> None:
+        """Takes the keyboard for the active overlay, so keys reach it even if the desktop
+        refuses to focus a window it did not open itself (focus-stealing prevention)."""
+        overlay = self._keyboard_owner
+        window = overlay.get_window() if overlay is not None else None
+        if self._closed or window is None or not window.is_viewable():
+            return
+        seat = window.get_display().get_default_seat()
+        status = seat.grab(window, Gdk.SeatCapabilities.KEYBOARD, False, None, None, None, None)
+        self._grabbed = status == Gdk.GrabStatus.SUCCESS
+        if not self._grabbed and self._grab_retry < 20:
+            # The window manager may still be making the window full screen; try again shortly.
+            self._grab_retry += 1
+            GLib.timeout_add(50, lambda: (self._try_grab(), False)[1])
+
+    def release_keyboard(self) -> None:
+        if self._grabbed:
+            display = Gdk.Display.get_default()
+            if display is not None:
+                display.get_default_seat().ungrab()
+            self._grabbed = False
+        self._grab_retry = 0
+
     def start_selection(self, owner: OverlayWindow) -> None:
         for overlay in self.overlays:
-            if overlay is not owner and not overlay.selection.isEmpty():
+            if overlay is not owner and not overlay.selection.is_empty():
                 overlay.clear_selection()
-        owner.activateWindow()
-        owner.setFocus()
+        if owner is not self._keyboard_owner:
+            self.release_keyboard()
+            self.activate(owner)
+
+    def message(self, parent: OverlayWindow, kind: Gtk.MessageType, text: str) -> None:
+        self.release_keyboard()
+        dialog = Gtk.MessageDialog(transient_for=parent if parent.get_visible() else None, modal=True,
+                                   message_type=kind, buttons=Gtk.ButtonsType.OK, text="dshot")
+        dialog.format_secondary_text(text)
+        dialog.set_keep_above(True)
+        dialog.run()
+        dialog.destroy()
+        if not self._closed and parent.get_visible():
+            self.activate(parent)
 
     def notify(self, title: str, message: str) -> None:
-        self.notification.emit(title, message)
+        if self.on_notify is not None:
+            self.on_notify(title, message)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self.release_keyboard()
         for overlay in self.overlays:
-            overlay.close()
+            overlay.shutdown()
+            overlay.destroy()
         self.overlays.clear()
-        # Let Qt finish delivering events to the closed windows before the session goes away.
-        QTimer.singleShot(0, self.finished.emit)
+        # Let GTK finish delivering events to the closed windows before the session goes away.
+        if self.on_finished is not None:
+            GLib.idle_add(lambda: (self.on_finished(), False)[1])
+
+
+def _server_time(window) -> int:
+    """X server time for focus requests; window managers ignore focus requests without one."""
+    try:
+        gi.require_version("GdkX11", "3.0")
+        from gi.repository import GdkX11
+        if isinstance(window, GdkX11.X11Window):
+            return GdkX11.x11_get_server_time(window)
+    except (ImportError, ValueError):
+        pass
+    return Gtk.get_current_event_time()

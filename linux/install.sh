@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # dshot installer for Linux. Installs for the current user only (no files outside $HOME except
 # distro packages). Tested targets: Arch/CachyOS (pacman) and Linux Mint/Ubuntu/Debian (apt).
+# dshot uses GTK 3 through the distribution's Python, so nothing is downloaded with pip.
 #
 #   ./install.sh                 interactive
 #   ./install.sh --yes           accept defaults (start at login, bind Print Screen)
@@ -13,7 +14,7 @@ for arg in "$@"; do
   case "$arg" in
     -y|--yes) ASSUME_YES=1 ;;
     --no-deps) INSTALL_DEPS=0 ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -36,41 +37,59 @@ ask() {  # ask "question" default(y/n)
 }
 
 install_packages() {
+  # The tray icon uses XApp on Cinnamon/MATE/Xfce and AppIndicator elsewhere (KDE Plasma, GNOME).
+  local xapp_desktop=0
+  case "${XDG_CURRENT_DESKTOP:-}" in *Cinnamon*|*CINNAMON*|*MATE*|*XFCE*) xapp_desktop=1 ;; esac
   if command -v pacman >/dev/null; then
     say "Installing packages with pacman (Arch / CachyOS)"
-    sudo pacman -S --needed --noconfirm pyside6 python-jeepney tesseract tesseract-data-eng tesseract-data-spa
+    local tray=libayatana-appindicator
+    [ "$xapp_desktop" = 1 ] && tray=xapp
+    sudo pacman -S --needed --noconfirm python python-gobject python-cairo gtk3 librsvg "$tray" python-jeepney \
+      tesseract tesseract-data-eng tesseract-data-spa
   elif command -v apt-get >/dev/null; then
     say "Installing packages with apt (Linux Mint / Ubuntu / Debian)"
+    local tray=gir1.2-ayatanaappindicator3-0.1
+    [ "$xapp_desktop" = 1 ] && tray=gir1.2-xapp-1.0
     sudo apt-get update -qq
-    # PySide6 is not packaged on Ubuntu 24.04 / Mint 22; it is installed with pip below.
-    sudo apt-get install -y python3 python3-venv python3-jeepney libxcb-cursor0 \
-      tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa
+    # On Linux Mint all of these except Tesseract's language data come preinstalled.
+    sudo apt-get install -y python3 python3-gi python3-gi-cairo gir1.2-gtk-3.0 librsvg2-common "$tray" \
+      python3-jeepney tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa
   elif command -v dnf >/dev/null; then
     say "Installing packages with dnf (Fedora)"
-    sudo dnf install -y python3-pyside6 python3-jeepney tesseract tesseract-langpack-eng tesseract-langpack-spa
+    sudo dnf install -y python3-gobject python3-cairo gtk3 librsvg2 libayatana-appindicator-gtk3 python3-jeepney \
+      tesseract tesseract-langpack-eng tesseract-langpack-spa
   else
-    echo "Unknown distribution: install Python 3, PySide6, jeepney and Tesseract (eng, spa) yourself." >&2
+    echo "Unknown distribution: install Python 3 with PyGObject (GTK 3), pycairo, jeepney and Tesseract (eng, spa) yourself." >&2
   fi
 }
 
 python_ok() {
-  "$1" -c 'import PySide6.QtWidgets, PySide6.QtSvg, PySide6.QtNetwork, jeepney' 2>/dev/null
+  "$1" -c 'import gi, gi._gi_cairo, cairo, jeepney
+for name, version in (("Gtk", "3.0"), ("Gdk", "3.0"), ("PangoCairo", "1.0"), ("GdkPixbuf", "2.0")):
+    gi.require_version(name, version)' 2>/dev/null
 }
 
 [ "$INSTALL_DEPS" = 1 ] && install_packages
 
-say "Setting up Python"
-PY="$(command -v python3 || true)"
-[ -n "$PY" ] || { echo "python3 not found." >&2; exit 1; }
-if python_ok "$PY"; then
-  echo "Using system Python with PySide6."
-else
-  echo "PySide6 not available from the system; installing it in $PREFIX/venv (about 100 MB)."
-  "$PY" -m venv --system-site-packages "$PREFIX/venv"
-  "$PREFIX/venv/bin/pip" install --quiet --upgrade pip
-  "$PREFIX/venv/bin/pip" install --quiet PySide6-Essentials jeepney
-  PY="$PREFIX/venv/bin/python"
-  python_ok "$PY" || { echo "PySide6 installation failed." >&2; exit 1; }
+say "Checking Python"
+# The distribution's own Python has the GTK bindings; a pyenv/conda python3 first in PATH, or a
+# second Python version installed next to the system one, would not. Use the first that works.
+PY=""
+for candidate in /usr/bin/python3 "$(command -v python3 || true)" /usr/bin/python3.[0-9]*; do
+  case "$candidate" in ""|*-config) continue ;; esac
+  if [ -x "$candidate" ] && python_ok "$candidate"; then PY="$candidate"; break; fi
+done
+if [ -z "$PY" ]; then
+  echo "Python's GTK 3 bindings are missing. Install PyGObject (GTK 3), pycairo and jeepney, then run this again." >&2
+  exit 1
+fi
+echo "Using $PY with GTK 3 (no extra download)."
+
+# Versions before 0.10 used Qt in a private Python environment; GTK needs none of it.
+if [ -d "$PREFIX/venv" ] && ask "Remove the Qt environment left by the previous dshot ($(du -sh "$PREFIX/venv" 2>/dev/null | cut -f1), no longer used)?" y; then
+  "$LAUNCHER" --quit >/dev/null 2>&1 || true
+  rm -rf "$PREFIX/venv"
+  echo "Removed $PREFIX/venv."
 fi
 
 say "Installing dshot to $PREFIX"

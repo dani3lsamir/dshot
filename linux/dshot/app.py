@@ -7,40 +7,26 @@ in your desktop's keyboard settings). `dshot --capture` starts the app if needed
 import argparse
 import gc
 import os
+import signal
+import socket
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer
-from PySide6.QtGui import QAction
-from PySide6.QtNetwork import QLocalServer
-from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+import gi
 
-from dshot import __version__, icons
-from dshot.capture import CaptureError, grab_screens
-from dshot.ipc import socket_path
-from dshot.overlay import CaptureSession
+gi.require_version("Gio", "2.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, GLib, Gtk  # noqa: E402
+
+from dshot import __version__, icons  # noqa: E402
+from dshot.capture import CaptureError, grab_screens  # noqa: E402
+from dshot.ipc import socket_path  # noqa: E402
+from dshot.overlay import CaptureSession  # noqa: E402
+from dshot.tray import Tray  # noqa: E402
 
 AUTOSTART_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart" / "dshot.desktop"
 # Short pause so the tray menu is gone before the screen is grabbed. Other triggers capture at once.
 MENU_CAPTURE_DELAY_MS = 180
-
-
-def qt_platform_override(env=os.environ) -> str | None:
-    """Qt platform to force before the QApplication exists, or None to keep Qt's choice.
-
-    Cinnamon's Wayland session does not reliably honour full-screen, stay-on-top or focus for
-    native Wayland Qt windows, so the capture overlay can come up misplaced or without keyboard
-    input. There dshot draws its windows through XWayland ("xcb", falling back to Wayland if the
-    X11 plugin cannot load); the screen itself is still read through the screenshot portal.
-    A QT_QPA_PLATFORM set by the user always wins.
-    """
-    if env.get("QT_QPA_PLATFORM"):
-        return None
-    wayland = bool(env.get("WAYLAND_DISPLAY")) or env.get("XDG_SESSION_TYPE") == "wayland"
-    desktops = env.get("XDG_CURRENT_DESKTOP", "").lower().split(":")
-    if wayland and "x-cinnamon" in desktops and env.get("DISPLAY"):
-        return "xcb;wayland"
-    return None
 
 
 def launcher_command() -> str:
@@ -67,70 +53,96 @@ def set_startup(enabled: bool) -> None:
         AUTOSTART_FILE.unlink()
 
 
-class DshotApp(QObject):
-    def __init__(self, server: QLocalServer):
-        super().__init__()
+def send_notification(title: str, body: str) -> None:
+    """Desktop notification over D-Bus; printed to stderr if no notification service answers."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                      "org.freedesktop.Notifications", "Notify",
+                      GLib.Variant("(susssasa{sv}i)", ("dshot", 0, icons.app_icon_path(), title, body, [], {}, 4000)),
+                      None, Gio.DBusCallFlags.NONE, 2000, None)
+    except GLib.Error:
+        print(f"dshot: {title}: {body}", file=sys.stderr)
+
+
+def listen(path: str) -> socket.socket | None:
+    """Single-instance socket. A leftover socket file is removed only if nobody answers on it
+    (a crash left it behind), so the socket of a live instance is never taken over."""
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(path)
+    except OSError:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.3)
+        try:
+            probe.connect(path)
+            alive = True
+        except OSError:
+            alive = False
+        finally:
+            probe.close()
+        if alive:
+            print("dshot: another dshot is already running.", file=sys.stderr)
+            server.close()
+            return None
+        try:
+            os.unlink(path)
+            server.bind(path)
+        except OSError as exc:
+            print(f"dshot: cannot listen on {path}: {exc}", file=sys.stderr)
+            server.close()
+            return None
+    server.listen(4)
+    server.setblocking(False)
+    return server
+
+
+class DshotApp:
+    def __init__(self, server: socket.socket):
         self._server = server
-        self._server.newConnection.connect(self._on_connection)
+        GLib.io_add_watch(server.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._on_connection)
         self._session: CaptureSession | None = None
         self._capturing = False  # Guards the gap between grab_screens() and the session being set.
-
-        self.tray = QSystemTrayIcon(icons.app_icon(light=True))
-        self.tray.setToolTip("dshot - click to capture")
-        menu = QMenu()
-        capture = QAction("Capture", menu)
-        capture.triggered.connect(lambda: self.request_capture(MENU_CAPTURE_DELAY_MS))
-        menu.addAction(capture)
-        startup = QAction("Start at login", menu, checkable=True)
-        startup.setChecked(startup_enabled())
-        startup.toggled.connect(self._toggle_startup)
-        menu.addAction(startup)
-        self._startup_action = startup
-        menu.addSeparator()
-        quit_action = QAction("Exit", menu)
-        quit_action.triggered.connect(QApplication.quit)
-        menu.addAction(quit_action)
-        self._menu = menu
-        self.tray.setContextMenu(menu)
-        self.tray.activated.connect(self._on_tray_activated)
-        if QSystemTrayIcon.isSystemTrayAvailable():
-            self.tray.show()
-        else:
+        self.tray = Tray(on_capture=lambda from_menu: self.request_capture(MENU_CAPTURE_DELAY_MS if from_menu else 0),
+                         on_quit=Gtk.main_quit, startup_enabled=startup_enabled(),
+                         on_startup_toggled=self._toggle_startup)
+        if self.tray.kind is None:
             print("dshot: no system tray found; run `dshot` again (or bind it to a key) to capture.",
                   file=sys.stderr)
-
-    def _on_tray_activated(self, reason) -> None:
-        # Left click captures, as in Lightshot; right click opens the menu.
-        if reason == QSystemTrayIcon.ActivationReason.Trigger:
-            self.request_capture()
 
     def _toggle_startup(self, enabled: bool) -> None:
         try:
             set_startup(enabled)
         except OSError as exc:
-            # Put the checkbox back to the real state without re-triggering this handler.
-            self._startup_action.blockSignals(True)
-            self._startup_action.setChecked(startup_enabled())
-            self._startup_action.blockSignals(False)
-            QMessageBox.warning(None, "Start at login", str(exc))
+            self.tray.set_startup_checked(startup_enabled())
+            dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK,
+                                       text="Start at login")
+            dialog.format_secondary_text(str(exc))
+            dialog.run()
+            dialog.destroy()
 
-    def _on_connection(self) -> None:
-        while self._server.hasPendingConnections():
-            socket = self._server.nextPendingConnection()
+    def _on_connection(self, _fd, _condition) -> bool:
+        while True:
             try:
-                if socket.bytesAvailable() == 0:
-                    socket.waitForReadyRead(250)
-                command = bytes(socket.readAll()).decode(errors="replace").strip()
-                socket.disconnectFromServer()
+                conn, _ = self._server.accept()
+            except (BlockingIOError, InterruptedError):
+                return True
+            except OSError:
+                return True
+            try:
+                conn.settimeout(0.25)
+                command = conn.recv(256).decode(errors="replace").strip()
+            except OSError:
+                command = ""
             finally:
-                socket.deleteLater()  # Otherwise one QLocalSocket leaks per capture request.
+                conn.close()
             if command == "quit":
-                QApplication.quit()
+                Gtk.main_quit()
             else:
                 self.request_capture()
 
     def request_capture(self, delay_ms: int = 0) -> None:
-        QTimer.singleShot(delay_ms, self.capture)
+        GLib.timeout_add(delay_ms, lambda: (self.capture(), False)[1])
 
     def capture(self) -> None:
         if self._session is not None or self._capturing:
@@ -143,9 +155,7 @@ class DshotApp(QObject):
             return
         finally:
             self._capturing = False
-        self._session = CaptureSession(shots)
-        self._session.notification.connect(self.notify)
-        self._session.finished.connect(self._on_session_finished)
+        self._session = CaptureSession(shots, on_finished=self._on_session_finished, on_notify=self.notify)
         self._session.show()
 
     def _on_session_finished(self) -> None:
@@ -154,10 +164,7 @@ class DshotApp(QObject):
         gc.collect()
 
     def notify(self, title: str, message: str) -> None:
-        if self.tray.isVisible() and QSystemTrayIcon.supportsMessages():
-            self.tray.showMessage(title, message, icons.app_icon(), 4000)
-        else:
-            print(f"dshot: {title}: {message}", file=sys.stderr)
+        send_notification(title, message)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -167,30 +174,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"dshot {__version__}")
     args = parser.parse_args(argv)
 
-    platform = qt_platform_override()
-    if platform:
-        os.environ["QT_QPA_PLATFORM"] = platform
-    app = QApplication(sys.argv[:1])
-    app.setApplicationName("dshot")
-    app.setDesktopFileName("dshot")
-    app.setQuitOnLastWindowClosed(False)
-    app.setWindowIcon(icons.app_icon())
-
     # A running dshot was already asked to capture by __main__ (as in the Windows build, opening
     # dshot again captures); getting here means this is the first instance.
     if args.quit:
         return 0
+    GLib.set_prgname("dshot")  # Matches dshot.desktop, so the desktop shows the right name and icon.
+    GLib.set_application_name("dshot")
+    if not Gtk.init_check(sys.argv[:1])[0]:
+        print("dshot: cannot open the display.", file=sys.stderr)
+        return 1
+    Gtk.Window.set_default_icon_from_file(icons.app_icon_path())
+
     path = socket_path()
-    server = QLocalServer()
-    # Try to listen first; only clear the socket path if that fails (a stale socket left by a
-    # crash), so we never remove the socket of another instance that is actually alive.
-    if not server.listen(path):
-        QLocalServer.removeServer(path)
-        if not server.listen(path):
-            print(f"dshot: cannot listen on {path}: {server.errorString()}", file=sys.stderr)
-            return 1
-    app.aboutToQuit.connect(server.close)
-    dshot = DshotApp(server)
+    server = listen(path)
+    if server is None:
+        return 1
+    app = DshotApp(server)
     if args.capture:
-        dshot.request_capture()
-    return app.exec()
+        app.request_capture()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, lambda: (Gtk.main_quit(), False)[1])
+    try:
+        Gtk.main()
+    finally:
+        server.close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return 0

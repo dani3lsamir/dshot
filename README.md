@@ -53,7 +53,7 @@ Keep `dshot.exe` in a fixed folder (for example `%LOCALAPPDATA%\dshot`), then ri
 
 **Linux Mint (Cinnamon) is supported:** use the same `dshot-linux.tar.gz`. The installer adds dshot to the Mint menu with its icon, shows it in the Cinnamon panel tray (with the light variant above, made for dark panels) and binds **Ctrl+Alt+S** (and, if you accept, Print Screen) right away. If you installed an earlier version, run `./install.sh` again to update the app and its icon.
 
-Works on CachyOS/Arch and Linux Mint/Ubuntu (other distributions with Python 3, PySide6 and Tesseract should work too), on X11 and Wayland (KDE Plasma, Cinnamon, GNOME).
+Works on CachyOS/Arch and Linux Mint/Ubuntu (other distributions with Python 3, GTK 3 (PyGObject) and Tesseract should work too), on X11 and Wayland (KDE Plasma, Cinnamon, GNOME). The Linux app is drawn with GTK 3, which Mint already ships, so nothing large is downloaded.
 
 ```sh
 tar xzf dshot-linux.tar.gz
@@ -63,7 +63,7 @@ cd dshot-linux
 
 The installer (asks for your password to install packages):
 
-- installs Qt for Python (PySide6), jeepney and Tesseract with English and Spanish data via `pacman` or `apt`; on Mint/Ubuntu, where PySide6 is not packaged, it puts PySide6 in a private environment under `~/.local/share/dshot`;
+- installs the GTK 3 Python bindings, the tray library (XApp on Cinnamon, AppIndicator on KDE/GNOME), jeepney and Tesseract with English and Spanish data via `pacman` or `apt` (on Mint only Tesseract's language data is usually new); it uses the distribution's own Python, with nothing downloaded through pip. If an older dshot left its Qt environment in `~/.local/share/dshot/venv` (about 100 MB), it offers to remove it;
 - installs dshot for your user only: `~/.local/bin/dshot`, an app-menu entry and the icon;
 - binds **Ctrl+Alt+S** to a capture, as on Windows, and optionally **Print Screen** too (replacing the desktop's screenshot key); it can also start dshot at login. On Cinnamon (Mint) the keys work immediately; on KDE Plasma (CachyOS) after you log out and back in. Elsewhere it prints the command to bind: `~/.local/bin/dshot --capture`.
 
@@ -76,7 +76,8 @@ Uninstall with `~/.local/share/dshot/uninstall.sh`; it also removes the shortcut
 - **Windows, Print Screen opens another tool:** dshot catches Print Screen before Windows does (since v0.8.1), even while *Settings > Bluetooth & devices > Keyboard > Use the Print screen key to open screen capture* is on. If another tool still opens, close other screenshot apps (Lightshot, ShareX...) and restart dshot. Ctrl+Alt+S always works.
 - **Windows, OCR says no language packs are installed:** add English and/or Spanish in *Settings > Time & language > Language & region*. Mixed-language text is recognized on a best-effort basis.
 - **Linux, Print Screen still opens the desktop's screenshot tool:** on KDE, log out and back in after installing, or set it in *System Settings > Keyboard > Shortcuts* (add the command `~/.local/bin/dshot --capture` and remove Print from Spectacle). On Cinnamon, check *Keyboard > Shortcuts > Custom shortcuts*.
-- **Linux Mint, Cinnamon on Wayland:** dshot draws its capture overlay through XWayland there (the capture still goes through the screenshot portal). To try native Wayland instead, start it with `QT_QPA_PLATFORM=wayland dshot`.
+- **Linux Mint, Cinnamon on Wayland:** dshot draws its capture overlay through XWayland there (the capture still goes through the screenshot portal). To try native Wayland instead, start it with `GDK_BACKEND=wayland dshot`.
+- **Linux, KDE Plasma / GNOME tray:** there the tray icon is an AppIndicator, which opens its menu on a left click; choose **Capture** (or middle-click the icon). On Cinnamon a left click captures directly.
 - **Linux, no tray icon:** GNOME needs the "AppIndicator and KStatusNotifierItem Support" extension. Without a tray, run `dshot` (or press the bound key) to capture.
 
 ## Build from source
@@ -97,10 +98,10 @@ dotnet publish .\src\dshot\dshot.csproj -c Release -r win-x64 --self-contained f
 
 ### Linux
 
-The Linux app is plain Python in `linux/dshot` (no build step). Run it from the checkout with `cd linux && python3 -m dshot`, and the tests with:
+The Linux app is plain Python with GTK 3 in `linux/dshot` (no build step). Run it from the checkout with `cd linux && python3 -m dshot`, and the tests with:
 
 ```sh
-cd linux && QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests
+cd linux && xvfb-run -a python3 -m unittest discover -s tests
 ```
 
 ### GitHub Actions
@@ -109,8 +110,8 @@ cd linux && QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests
 
 ## Status
 
-As of December 2026 (v0.9.1): the Windows build compiles on GitHub's Windows runners and is being tested by hand. The Linux app passes automated tests on every build (capture, copy, OCR in English and Spanish on X11, and the Wayland portal protocol) and has been installed on a real Linux Mint Cinnamon desktop, where capture with Print Screen and Ctrl+Alt+S works; it has not yet been tried on a real KDE desktop. Known limits: every monitor is captured on both systems, but a selection stays within one monitor; multi-monitor capture on Windows compiles and is still to be confirmed by hand on a multi-monitor PC; on Linux, mixed per-monitor scaling on Wayland may be slightly off. Windows OCR can fail on protected content or without the language packs.
+As of December 2026 (v0.9.1): the Windows build compiles on GitHub's Windows runners and is being tested by hand. The Linux app passes automated tests on every build (capture, copy, OCR in English and Spanish on X11, and the Wayland portal protocol) and has been installed on a real Linux Mint Cinnamon desktop, where capture with Print Screen and Ctrl+Alt+S works; it has not yet been tried on a real KDE desktop. The GTK rewrite of the Linux app (v0.10.0, not yet released) passes the same tests plus end-to-end runs under Xvfb (capture, selection, copy, installer and uninstaller, HiDPI scale 2), but has not yet been tried on a real desktop. Known limits: every monitor is captured on both systems, but a selection stays within one monitor; multi-monitor capture on Windows compiles and is still to be confirmed by hand on a multi-monitor PC; on Linux, mixed per-monitor scaling on Wayland may be slightly off. Windows OCR can fail on protected content or without the language packs.
 
 ## Third-party code
 
-dshot implements its features with public Windows APIs, and on Linux with Qt (PySide6, LGPL), jeepney (MIT) and Tesseract (Apache-2.0), which are installed separately and not bundled. It contains no ShareX (GPL-3.0) or PowerToys (MIT) code.
+dshot implements its features with public Windows APIs, and on Linux with GTK 3 and PyGObject (LGPL), pycairo (LGPL/MPL), XApp or AppIndicator (LGPL), jeepney (MIT) and Tesseract (Apache-2.0), which are installed separately and not bundled. It contains no ShareX (GPL-3.0) or PowerToys (MIT) code.

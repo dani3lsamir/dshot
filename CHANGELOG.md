@@ -4,10 +4,17 @@ Notas de cada versión publicada. El workflow de release toma la sección del ta
 correspondiente (por ejemplo `## v0.9.0`) y la usa como cuerpo del release en GitHub,
 añadiéndole las instrucciones de descarga.
 
-## Sin publicar
+## v0.10.0 (sin publicar)
+
+**Linux: GTK en lugar de Qt**
+- La versión de Linux se reescribió con **GTK 3**, que Linux Mint ya trae instalado. Ya no se descargan ~100 MB de Qt con pip ni se crea un entorno de Python privado: dshot usa el Python del sistema. En CachyOS/Arch se instalan los paquetes GTK de pacman (pequeños).
+- Al reinstalar, el instalador ofrece borrar el entorno Qt antiguo (`~/.local/share/dshot/venv`).
+- Mismas funciones que antes: selección con asas, rectángulo, flecha, lápiz, texto (con acentos y ñ mediante teclas muertas), color, deshacer, copiar, guardar PNG, OCR en inglés y español, bandeja, inicio con la sesión e instancia única.
+- Bandeja: en Cinnamon usa el icono XApp nativo (clic izquierdo captura, clic derecho abre el menú). En KDE Plasma y GNOME usa AppIndicator, que abre el menú con el clic izquierdo (primera opción **Capture**; clic central captura).
+- Guardar propone la carpeta de imágenes del usuario en su idioma (p. ej. `~/Imágenes`).
 
 **Cinnamon en Wayland (Linux Mint)**
-- En la sesión Wayland de Cinnamon, dshot dibuja la capa de selección por XWayland, porque Cinnamon no respeta bien la pantalla completa, el "siempre encima" ni el foco de las ventanas Qt nativas de Wayland. La captura sigue pasando por el portal de capturas. Si las librerías X11 de Qt no están, usa Wayland como antes; `QT_QPA_PLATFORM` definido por el usuario siempre tiene prioridad.
+- En la sesión Wayland de Cinnamon, dshot dibuja la capa de selección por XWayland, porque Cinnamon Wayland aún no respeta bien la pantalla completa ni el foco de teclado de estas ventanas. La captura sigue pasando por el portal de capturas. `GDK_BACKEND` definido por el usuario siempre tiene prioridad.
 
 ## v0.9.1
 

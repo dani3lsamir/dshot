@@ -1,8 +1,8 @@
 # Claude Code working instructions: dshot
 
 - Current repository/project/executable name is **dshot** (all lowercase, exactly; formerly danidshot).
-- Windows app: `src/dshot/dshot.csproj` (C#/WPF). Linux app: `linux/dshot` (Python 3 + PySide6, Tesseract OCR, xdg-desktop-portal on Wayland), installed with `linux/install.sh`. Keep both at feature parity.
-- Linux tests: `cd linux && QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests` (needs tesseract-ocr-eng/spa).
+- Windows app: `src/dshot/dshot.csproj` (C#/WPF). Linux app: `linux/dshot` (Python 3 + GTK 3 via PyGObject/pycairo using the distribution's Python, Tesseract OCR, xdg-desktop-portal on Wayland), installed with `linux/install.sh`. Keep both at feature parity.
+- Linux tests: `cd linux && xvfb-run -a python3 -m unittest discover -s tests` (needs python3-gi, gir1.2-gtk-3.0, xvfb and tesseract-ocr-eng/spa; use the system Python that has the GTK bindings).
 - Windows local build: `build_windows.bat`; output must be `release/dshot.exe`.
 - GitHub Actions: `.github/workflows/windows-exe.yml` ("Build dshot"), artifacts `dshot-Windows-x64` and `dshot-Linux`; a release_tag input publishes a release with `dshot.exe` and `dshot-linux.tar.gz`.
 - Feature scope: region screenshots, clipboard image, PNG save, annotations (text/rectangles/arrows/pen/undo/color), English/Spanish offline OCR and auto clipboard copy, tray, startup. No other ShareX/PowerToys features.

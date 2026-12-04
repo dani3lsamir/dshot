@@ -42,24 +42,19 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Install test dependencies
         run: |
+          # The app runs on the distribution's Python with its GTK 3 bindings, as on Mint/Ubuntu.
           sudo apt-get update -qq
-          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa \
-            libegl1 libxkbcommon0 libfontconfig1 fonts-dejavu-core shellcheck
-          pip install --quiet PySide6-Essentials jeepney pyflakes
+          sudo apt-get install -y -qq python3-gi python3-gi-cairo gir1.2-gtk-3.0 librsvg2-common \
+            gir1.2-xapp-1.0 gir1.2-ayatanaappindicator3-0.1 python3-jeepney python3-pyflakes \
+            tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa fonts-dejavu-core xvfb shellcheck
       - name: Lint
         run: |
-          python -m pyflakes linux/dshot linux/tests
+          /usr/bin/python3 -m pyflakes linux/dshot linux/tests
           shellcheck linux/install.sh linux/uninstall.sh
-      - name: Unit tests (offscreen)
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: python -m unittest discover -s linux/tests -v
+      - name: Unit tests (Xvfb)
+        run: xvfb-run -a /usr/bin/python3 -m unittest discover -s linux/tests -v
       - name: Package
         run: |
           mkdir -p dist/dshot-linux
