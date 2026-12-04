@@ -25,6 +25,24 @@ AUTOSTART_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")
 MENU_CAPTURE_DELAY_MS = 180
 
 
+def qt_platform_override(env=os.environ) -> str | None:
+    """Qt platform to force before the QApplication exists, or None to keep Qt's choice.
+
+    Cinnamon's Wayland session does not reliably honour full-screen, stay-on-top or focus for
+    native Wayland Qt windows, so the capture overlay can come up misplaced or without keyboard
+    input. There dshot draws its windows through XWayland ("xcb", falling back to Wayland if the
+    X11 plugin cannot load); the screen itself is still read through the screenshot portal.
+    A QT_QPA_PLATFORM set by the user always wins.
+    """
+    if env.get("QT_QPA_PLATFORM"):
+        return None
+    wayland = bool(env.get("WAYLAND_DISPLAY")) or env.get("XDG_SESSION_TYPE") == "wayland"
+    desktops = env.get("XDG_CURRENT_DESKTOP", "").lower().split(":")
+    if wayland and "x-cinnamon" in desktops and env.get("DISPLAY"):
+        return "xcb;wayland"
+    return None
+
+
 def launcher_command() -> str:
     """Command that starts dshot, for the autostart entry (set by the installed launcher script)."""
     launcher = os.environ.get("DSHOT_LAUNCHER")
@@ -149,6 +167,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"dshot {__version__}")
     args = parser.parse_args(argv)
 
+    platform = qt_platform_override()
+    if platform:
+        os.environ["QT_QPA_PLATFORM"] = platform
     app = QApplication(sys.argv[:1])
     app.setApplicationName("dshot")
     app.setDesktopFileName("dshot")

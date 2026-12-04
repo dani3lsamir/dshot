@@ -4,6 +4,11 @@ Notas de cada versión publicada. El workflow de release toma la sección del ta
 correspondiente (por ejemplo `## v0.9.0`) y la usa como cuerpo del release en GitHub,
 añadiéndole las instrucciones de descarga.
 
+## Sin publicar
+
+**Cinnamon en Wayland (Linux Mint)**
+- En la sesión Wayland de Cinnamon, dshot dibuja la capa de selección por XWayland, porque Cinnamon no respeta bien la pantalla completa, el "siempre encima" ni el foco de las ventanas Qt nativas de Wayland. La captura sigue pasando por el portal de capturas. Si las librerías X11 de Qt no están, usa Wayland como antes; `QT_QPA_PLATFORM` definido por el usuario siempre tiene prioridad.
+
 ## v0.9.1
 
 **Ícono**

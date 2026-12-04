@@ -47,6 +47,24 @@ def run_ocr(image: QImage) -> str:
     return result.get("text", "")
 
 
+class PlatformTests(unittest.TestCase):
+    def test_cinnamon_wayland_uses_xwayland(self):
+        from dshot.app import qt_platform_override
+        env = {"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "X-Cinnamon", "DISPLAY": ":0"}
+        self.assertEqual(qt_platform_override(env), "xcb;wayland")
+
+    def test_other_sessions_keep_qt_default(self):
+        from dshot.app import qt_platform_override
+        self.assertIsNone(qt_platform_override({"XDG_SESSION_TYPE": "x11", "XDG_CURRENT_DESKTOP": "X-Cinnamon",
+                                                "DISPLAY": ":0"}))
+        self.assertIsNone(qt_platform_override({"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "KDE",
+                                                "DISPLAY": ":0"}))
+        # No XWayland, or the user chose a platform: leave it alone.
+        self.assertIsNone(qt_platform_override({"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "X-Cinnamon"}))
+        self.assertIsNone(qt_platform_override({"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "X-Cinnamon",
+                                                "DISPLAY": ":0", "QT_QPA_PLATFORM": "wayland"}))
+
+
 class GeometryTests(unittest.TestCase):
     def test_crop_rects_side_by_side_scaled(self):
         # Two 1920x1080 logical screens captured by the portal at 2x.
