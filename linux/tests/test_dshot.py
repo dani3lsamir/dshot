@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -18,7 +19,7 @@ gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 from dshot.backend import gdk_backend_override  # noqa: E402
-from dshot.capture import ScreenShot, cinnamon_wayland_screens, crop_rects, split_virtual_desktop  # noqa: E402
+from dshot.capture import CaptureError, ScreenShot, cinnamon_wayland_screens, crop_rects, portal_screenshot, split_virtual_desktop  # noqa: E402
 from dshot.geometry import Rect  # noqa: E402
 from dshot.ocr import OcrJob, clean  # noqa: E402
 from dshot.overlay import PALETTE, CaptureSession, Mark, Tool, compose  # noqa: E402
@@ -150,6 +151,41 @@ class CinnamonWaylandTests(unittest.TestCase):
     def test_without_cinnamon_on_the_bus_falls_back_quietly(self):
         os.environ["XDG_CURRENT_DESKTOP"] = "X-Cinnamon"
         self.assertIsNone(cinnamon_wayland_screens([Rect(0, 0, 1920, 1080), Rect(1920, 0, 1920, 1080)]))
+
+
+class PortalTests(unittest.TestCase):
+    def test_loads_and_removes_the_image_from_the_returned_request_handle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture with spaces.png"
+            solid(9, 6, BLUE).write_to_png(str(path))
+            bus = Mock()
+            bus.get_unique_name.return_value = ":1.42"
+            returned_handle = "/org/freedesktop/portal/desktop/request/1_42/alternate"
+            bus.signal_subscribe.return_value = 7
+            bus.call_sync.return_value = GLib.Variant("(o)", (returned_handle,))
+
+            def schedule_response(*args):
+                callback = args[6]
+                GLib.idle_add(callback, bus, "", returned_handle, "", "Response",
+                              GLib.Variant("(ua{sv})", (0, {"uri": GLib.Variant("s", path.as_uri())})))
+                return 7
+
+            bus.signal_subscribe.side_effect = schedule_response
+            with patch("dshot.capture.Gio.bus_get_sync", return_value=bus):
+                capture = portal_screenshot(timeout=1)
+            self.assertEqual((capture.get_width(), capture.get_height()), (9, 6))
+            self.assertFalse(path.exists())
+            bus.signal_unsubscribe.assert_called_once_with(7)
+
+    def test_unsubscribes_after_a_timeout(self):
+        bus = Mock()
+        bus.get_unique_name.return_value = ":1.42"
+        bus.signal_subscribe.return_value = 8
+        bus.call_sync.return_value = GLib.Variant("(o)", ("/request",))
+        with patch("dshot.capture.Gio.bus_get_sync", return_value=bus):
+            with self.assertRaisesRegex(CaptureError, "did not answer"):
+                portal_screenshot(timeout=0.01)
+        bus.signal_unsubscribe.assert_called_once_with(8)
 
 
 class GeometryTests(unittest.TestCase):

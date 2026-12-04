@@ -63,9 +63,11 @@ cd dshot-linux
 
 The installer (asks for your password to install packages):
 
-- installs the GTK 3 Python bindings, the tray library (XApp on Cinnamon, AppIndicator on KDE/GNOME), jeepney and Tesseract with English and Spanish data via `pacman` or `apt` (on Mint only Tesseract's language data is usually new); it uses the distribution's own Python, with nothing downloaded through pip. If an older dshot left its Qt environment in `~/.local/share/dshot/venv` (about 100 MB), it offers to remove it;
+- installs the GTK 3 Python bindings, the tray library (XApp on Cinnamon, AppIndicator on KDE/GNOME) and Tesseract with English and Spanish data via `pacman` or `apt` (on Mint only Tesseract's language data is usually new); it uses the distribution's own Python, with nothing downloaded through pip. If an older dshot left its Qt environment in `~/.local/share/dshot/venv` (about 100 MB), it offers to remove it;
 - installs dshot for your user only: `~/.local/bin/dshot`, an app-menu entry and the icon;
 - binds **Ctrl+Alt+S** to a capture, as on Windows, and optionally **Print Screen** too (replacing the desktop's screenshot key); it can also start dshot at login. On Cinnamon (Mint) the keys work immediately; on KDE Plasma (CachyOS) after you log out and back in. Elsewhere it prints the command to bind: `~/.local/bin/dshot --capture`.
+
+For a capture-only setup, run `./install.sh --on-demand`. The launcher starts a capture and exits when it closes. Add `--no-deps` if the system GTK Python bindings are already installed.
 
 Everything else works as on Windows: press Ctrl+Alt+S or left-click the tray icon to capture, same toolbar and shortcuts, and running `dshot` again while it runs starts a capture. On Wayland the screen is read through the desktop's screenshot portal, which may ask for permission the first time.
 
@@ -114,4 +116,4 @@ As of December 2026 (v0.10.0): the Windows build compiles on GitHub's Windows ru
 
 ## Third-party code
 
-dshot implements its features with public Windows APIs, and on Linux with GTK 3 and PyGObject (LGPL), pycairo (LGPL/MPL), XApp or AppIndicator (LGPL), jeepney (MIT) and Tesseract (Apache-2.0), which are installed separately and not bundled. It contains no ShareX (GPL-3.0) or PowerToys (MIT) code.
+dshot implements its features with public Windows APIs, and on Linux with GTK 3 and PyGObject (LGPL), pycairo (LGPL/MPL), XApp or AppIndicator (LGPL) and Tesseract (Apache-2.0), which are installed separately and not bundled. It contains no ShareX (GPL-3.0) or PowerToys (MIT) code.

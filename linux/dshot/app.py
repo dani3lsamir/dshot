@@ -98,15 +98,17 @@ def listen(path: str) -> socket.socket | None:
 
 
 class DshotApp:
-    def __init__(self, server: socket.socket):
+    def __init__(self, server: socket.socket, once: bool = False):
         self._server = server
+        self._once = once
+        self.exit_status = 0
         GLib.io_add_watch(server.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._on_connection)
         self._session: CaptureSession | None = None
         self._capturing = False  # Guards the gap between grab_screens() and the session being set.
-        self.tray = Tray(on_capture=lambda from_menu: self.request_capture(MENU_CAPTURE_DELAY_MS if from_menu else 0),
+        self.tray = None if once else Tray(on_capture=lambda from_menu: self.request_capture(MENU_CAPTURE_DELAY_MS if from_menu else 0),
                          on_quit=Gtk.main_quit, startup_enabled=startup_enabled(),
                          on_startup_toggled=self._toggle_startup)
-        if self.tray.kind is None:
+        if self.tray is not None and self.tray.kind is None:
             print("dshot: no system tray found; run `dshot` again (or bind it to a key) to capture.",
                   file=sys.stderr)
 
@@ -152,6 +154,10 @@ class DshotApp:
             shots = grab_screens()
         except CaptureError as exc:
             self.notify("Capture failed", str(exc))
+            if self._once:
+                self.exit_status = 1
+                print(f"dshot: {exc}", file=sys.stderr)
+                Gtk.main_quit()
             return
         finally:
             self._capturing = False
@@ -160,8 +166,11 @@ class DshotApp:
 
     def _on_session_finished(self) -> None:
         self._session = None
-        # A capture holds full-screen images; free them now so the idle tray app stays small.
-        gc.collect()
+        if self._once:
+            Gtk.main_quit()
+        else:
+            # Release full-screen images to keep the idle tray process small.
+            gc.collect()
 
     def notify(self, title: str, message: str) -> None:
         send_notification(title, message)
@@ -170,6 +179,7 @@ class DshotApp:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dshot", description="Screenshot, annotation and OCR tool.")
     parser.add_argument("--capture", action="store_true", help="start a capture (starting dshot if needed)")
+    parser.add_argument("--once", action="store_true", help="exit after this capture closes (implies --capture)")
     parser.add_argument("--quit", action="store_true", help="exit the running dshot")
     parser.add_argument("--version", action="version", version=f"dshot {__version__}")
     args = parser.parse_args(argv)
@@ -189,8 +199,8 @@ def main(argv: list[str] | None = None) -> int:
     server = listen(path)
     if server is None:
         return 1
-    app = DshotApp(server)
-    if args.capture:
+    app = DshotApp(server, once=args.once)
+    if args.capture or args.once:
         app.request_capture()
     for signum in (signal.SIGINT, signal.SIGTERM):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, lambda: (Gtk.main_quit(), False)[1])
@@ -202,4 +212,4 @@ def main(argv: list[str] | None = None) -> int:
             os.unlink(path)
         except OSError:
             pass
-    return 0
+    return app.exit_status

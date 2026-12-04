@@ -11,7 +11,6 @@ import json
 import os
 import tempfile
 import time
-import urllib.parse
 from dataclasses import dataclass
 
 import cairo
@@ -189,44 +188,61 @@ def crop_rects(width: int, height: int, geometries: list[Rect]) -> list[Rect]:
 
 
 def portal_screenshot(timeout: float = 60) -> cairo.ImageSurface:
+    portal = "org.freedesktop.portal.Desktop"
     try:
-        from jeepney import DBusAddress, MatchRule, message_bus, new_method_call
-        from jeepney.io.blocking import Proxy, open_dbus_connection
-    except ImportError as exc:
-        raise CaptureError("Wayland capture needs the Python 'jeepney' package.") from exc
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except GLib.Error as exc:
+        raise CaptureError("Cannot reach the desktop session bus.") from exc
 
+    token = f"dshot{os.getpid()}_{time.monotonic_ns()}"
+    sender = bus.get_unique_name().lstrip(":").replace(".", "_")
+    request_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+    loop = GLib.MainLoop()
+    response = None
+
+    def receive(_bus, _sender, path, _interface, _signal, parameters):
+        nonlocal response
+        if path == request_path:
+            response = parameters.unpack()
+            loop.quit()
+
+    def expire(*_):
+        loop.quit()
+        return False
+
+    # Subscribe before asking: the portal can emit Response as soon as it returns.
+    # Match the returned handle too, in case the portal assigns a different path.
+    subscription = bus.signal_subscribe(
+        portal, "org.freedesktop.portal.Request", "Response", None, None,
+        Gio.DBusSignalFlags.NONE, receive,
+    )
     try:
-        conn = open_dbus_connection(bus="SESSION")
-    except Exception as exc:  # noqa: BLE001 - any D-Bus failure means no portal
-        raise CaptureError(f"Cannot reach the desktop session bus: {exc}") from exc
+        options = {"handle_token": GLib.Variant("s", token), "interactive": GLib.Variant("b", False)}
+        reply = bus.call_sync(
+            portal, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Screenshot",
+            "Screenshot", GLib.Variant("(sa{sv})", ("", options)), GLib.VariantType.new("(o)"),
+            Gio.DBusCallFlags.NONE, 10000, None,
+        )
+        request_path, = reply.unpack()
+        timer = GLib.timeout_source_new(max(1, int(timeout * 1000)))
+        timer.set_callback(expire)
+        timer.attach()
+        try:
+            loop.run()
+        finally:
+            timer.destroy()
+    except GLib.Error as exc:
+        raise CaptureError(f"Screenshot portal error: {exc.message}") from exc
+    finally:
+        bus.signal_unsubscribe(subscription)
 
-    with conn:
-        # The portal answers on a Request object whose path is derived from our name and token.
-        token = f"dshot{os.getpid()}_{int(time.time() * 1000)}"
-        sender = conn.unique_name.lstrip(":").replace(".", "_")
-        request_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
-        rule = MatchRule(type="signal", interface="org.freedesktop.portal.Request",
-                         member="Response", path=request_path)
-        Proxy(message_bus, conn).AddMatch(rule)
-
-        portal = DBusAddress("/org/freedesktop/portal/desktop", bus_name="org.freedesktop.portal.Desktop",
-                             interface="org.freedesktop.portal.Screenshot")
-        options = {"handle_token": ("s", token), "interactive": ("b", False)}
-        call = new_method_call(portal, "Screenshot", "sa{sv}", ("", options))
-        with conn.filter(rule) as responses:
-            try:
-                conn.send_and_get_reply(call, timeout=10)
-                signal = conn.recv_until_filtered(responses, timeout=timeout)
-            except TimeoutError as exc:
-                raise CaptureError("The screenshot portal did not answer.") from exc
-            except Exception as exc:  # noqa: BLE001
-                raise CaptureError(f"Screenshot portal error: {exc}") from exc
-
-    response, results = signal.body
-    if response != 0:
+    if response is None:
+        raise CaptureError("The screenshot portal did not answer.")
+    status, results = response
+    if status != 0:
         raise CaptureError("The screenshot was cancelled or not allowed by the desktop.")
-    uri = results.get("uri", ("s", ""))[1]
-    path = urllib.parse.unquote(urllib.parse.urlparse(uri).path)
+    uri = results.get("uri", "")
+    path = Gio.File.new_for_uri(uri).get_path() if uri else None
     if not path:
         raise CaptureError("The screenshot portal returned an empty path.")
     # The portal writes a file just for this request (Cinnamon into ~/Pictures); we only need
