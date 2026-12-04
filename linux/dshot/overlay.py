@@ -4,7 +4,11 @@ Annotations are stored in logical (widget) coordinates and drawn by one function
 and into the exported image, so what you see is exactly what gets copied or saved.
 """
 
+import io
 import math
+import os
+import shutil
+import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, auto
@@ -21,7 +25,7 @@ gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 from dshot import icons  # noqa: E402
-from dshot.capture import ScreenShot, crop, pixbuf_from_surface  # noqa: E402
+from dshot.capture import ScreenShot, crop, is_wayland_session, pixbuf_from_surface  # noqa: E402
 from dshot.geometry import Rect  # noqa: E402
 from dshot.ocr import OcrJob  # noqa: E402
 
@@ -168,13 +172,47 @@ def compose(image: cairo.ImageSurface, view_size: tuple[float, float], selection
     return out
 
 
+class ClipboardError(Exception):
+    pass
+
+
+def wayland_clipboard_helper() -> str | None:
+    if is_wayland_session():
+        return shutil.which("wl-copy")
+    return None
+
+
+def copy_wayland(helper: str, data: bytes, mime_type: str) -> None:
+    command = [helper, "--type", mime_type]
+    runtime = GLib.get_user_runtime_dir()
+    if os.path.exists(os.path.join(runtime, "systemd", "private")) and shutil.which("systemd-run"):
+        # A shortcut may launch DShot in a systemd service. The clipboard owner
+        # must live outside that service so it can keep serving data after exit.
+        command = ["systemd-run", "--user", "--scope", "--quiet", *command]
+    try:
+        subprocess.run(command, input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ClipboardError("Could not copy to the Wayland clipboard.") from exc
+
+
 def copy_image_to_clipboard(image: cairo.ImageSurface) -> None:
+    helper = wayland_clipboard_helper()
+    if helper:
+        image_data = io.BytesIO()
+        image.write_to_png(image_data)
+        copy_wayland(helper, image_data.getvalue(), "image/png")
+        return
     clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
     clipboard.set_image(pixbuf_from_surface(image))
-    clipboard.store()  # Hand it to the desktop's clipboard manager, so it outlives the capture.
+    clipboard.store()
 
 
 def copy_text_to_clipboard(text: str) -> None:
+    helper = wayland_clipboard_helper()
+    if helper:
+        copy_wayland(helper, text.encode("utf-8"), "text/plain;charset=utf-8")
+        return
     clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
     clipboard.set_text(text, -1)
     clipboard.store()
@@ -726,7 +764,11 @@ class OverlayWindow(Gtk.Window):
     def copy_image(self) -> None:
         if not self.has_selection or self._busy:
             return
-        copy_image_to_clipboard(self.composed())
+        try:
+            copy_image_to_clipboard(self.composed())
+        except ClipboardError as exc:
+            self.session.message(self, Gtk.MessageType.WARNING, str(exc))
+            return
         self.session.close()
 
     def save_image(self) -> None:
@@ -784,7 +826,11 @@ class OverlayWindow(Gtk.Window):
             self.session.message(self, Gtk.MessageType.INFO,
                                  "No text found. Try a larger region or text with better contrast.")
             return
-        copy_text_to_clipboard(text)
+        try:
+            copy_text_to_clipboard(text)
+        except ClipboardError as exc:
+            self.session.message(self, Gtk.MessageType.WARNING, str(exc))
+            return
         self.session.notify("Text copied", text if len(text) <= 120 else text[:117] + "...")
         self.session.close()
 

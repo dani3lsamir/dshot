@@ -67,7 +67,7 @@ The installer (asks for your password to install packages):
 - installs dshot for your user only: `~/.local/bin/dshot`, an app-menu entry and the icon;
 - binds **Ctrl+Alt+S** to a capture, as on Windows, and optionally **Print Screen** too (replacing the desktop's screenshot key); it can also start dshot at login. On Cinnamon (Mint) the keys work immediately; on KDE Plasma (CachyOS) after you log out and back in. Elsewhere it prints the command to bind: `~/.local/bin/dshot --capture`.
 
-For a capture-only setup, run `./install.sh --on-demand`. The launcher starts a capture and exits when it closes. Add `--no-deps` if the system GTK Python bindings are already installed.
+For a capture-only setup, run `./install.sh --on-demand`. The launcher starts a capture and exits when it closes. Add `--no-deps` if the system GTK Python bindings are already installed. On Wayland, install `wl-clipboard` to keep copied images or text available after dshot closes.
 
 Everything else works as on Windows: press Ctrl+Alt+S or left-click the tray icon to capture, same toolbar and shortcuts, and running `dshot` again while it runs starts a capture. On Wayland the screen is read through the desktop's screenshot portal, which may ask for permission the first time.
 

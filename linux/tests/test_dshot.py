@@ -22,7 +22,7 @@ from dshot.backend import gdk_backend_override  # noqa: E402
 from dshot.capture import CaptureError, ScreenShot, cinnamon_wayland_screens, crop_rects, portal_screenshot, split_virtual_desktop  # noqa: E402
 from dshot.geometry import Rect  # noqa: E402
 from dshot.ocr import OcrJob, clean  # noqa: E402
-from dshot.overlay import PALETTE, CaptureSession, Mark, Tool, compose, selection_damage  # noqa: E402
+from dshot.overlay import PALETTE, CaptureSession, Mark, Tool, compose, copy_image_to_clipboard, copy_text_to_clipboard, selection_damage  # noqa: E402
 
 BLUE = (0x2d / 255, 0x6c / 255, 0xdf / 255)
 RED = (0xdf / 255, 0x2d / 255, 0x2d / 255)
@@ -264,6 +264,23 @@ class OcrTests(unittest.TestCase):
 
     def test_clean(self):
         self.assertEqual(clean("a  \n\n\n\nb\f"), "a\n\nb")
+
+
+class ClipboardTests(unittest.TestCase):
+    def test_wayland_image_is_offered_as_png(self):
+        with patch("dshot.overlay.wayland_clipboard_helper", return_value="/bin/wl-copy"), \
+             patch("dshot.overlay.copy_wayland") as copy:
+            copy_image_to_clipboard(solid(12, 6, BLUE))
+        helper, data, mime_type = copy.call_args.args
+        self.assertEqual(helper, "/bin/wl-copy")
+        self.assertEqual(mime_type, "image/png")
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_wayland_ocr_text_is_offered_as_utf8(self):
+        with patch("dshot.overlay.wayland_clipboard_helper", return_value="/bin/wl-copy"), \
+             patch("dshot.overlay.copy_wayland") as copy:
+            copy_text_to_clipboard("Año señal")
+        copy.assert_called_once_with("/bin/wl-copy", "Año señal".encode(), "text/plain;charset=utf-8")
 
 
 class OverlayTests(unittest.TestCase):
