@@ -15,6 +15,7 @@ añadiéndole las instrucciones de descarga.
 
 **Cinnamon en Wayland (Linux Mint)**
 - En la sesión Wayland de Cinnamon, dshot dibuja la capa de selección por XWayland, porque Cinnamon Wayland aún no respeta bien la pantalla completa ni el foco de teclado de estas ventanas. La captura sigue pasando por el portal de capturas. `GDK_BACKEND` definido por el usuario siempre tiene prioridad.
+- Con **dos o más monitores en Cinnamon 6.6 sobre Wayland**, el portal de capturas solo devolvía el primer monitor, así que la selección salía mal en los demás. Ahí dshot ahora lee cada monitor directamente del compositor de Cinnamon; en otras versiones, o si eso falla, usa el portal como antes. Probado en un Linux Mint real con dos monitores.
 
 ## v0.9.1
 

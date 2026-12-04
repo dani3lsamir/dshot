@@ -7,7 +7,9 @@ grabbed directly, which is instant and needs no permission.
 Images are cairo RGB24 surfaces at device resolution; geometries are logical (GDK) pixels.
 """
 
+import json
 import os
+import tempfile
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -16,7 +18,7 @@ import cairo
 import gi
 
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib  # noqa: E402
 
 from dshot.geometry import Rect  # noqa: E402
 
@@ -53,7 +55,7 @@ def grab_screens() -> list[ScreenShot]:
     if not geometries:
         raise CaptureError("No screen found.")
     if is_wayland_session():
-        return split_virtual_desktop(portal_screenshot(), geometries)
+        return cinnamon_wayland_screens(geometries) or split_virtual_desktop(portal_screenshot(), geometries)
     root = Gdk.get_default_root_window()
     shots = []
     for i, g in enumerate(geometries):
@@ -63,6 +65,60 @@ def grab_screens() -> list[ScreenShot]:
             raise CaptureError(f"Could not read screen {i + 1}.")
         shots.append(ScreenShot(i, g, surface_from_pixbuf(pixbuf)))
     return shots
+
+
+def cinnamon_wayland_screens(geometries: list[Rect]) -> list[ScreenShot] | None:
+    # Cinnamon 6.6's portal only reads the first Wayland output. Read each view
+    # through the compositor, then use the normal portal on other releases.
+    if len(geometries) < 2 or "X-Cinnamon" not in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":"):
+        return None
+
+    try:
+        shell = Gio.DBusProxy.new_for_bus_sync(
+            Gio.BusType.SESSION, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None,
+            "org.Cinnamon", "/org/Cinnamon", "org.Cinnamon", None,
+        )
+        version = shell.get_cached_property("CinnamonVersion")
+        if version is None or not version.get_string().startswith("6.6."):
+            return None
+
+        with tempfile.TemporaryDirectory(prefix="dshot-", dir=GLib.get_user_runtime_dir()) as scratch:
+            paths = [os.path.join(scratch, f"{i}.png") for i in range(len(geometries))]
+            targets = [[g.x, g.y, g.w, g.h, path] for g, path in zip(geometries, paths)]
+            script = """
+                ((targets) => {
+                    const Rectangle = imports.gi.cairo.RectangleInt;
+                    for (const [x, y, width, height, path] of targets) {
+                        const rect = new Rectangle({x, y, width, height});
+                        const [ok, captures] = global.stage.capture(false, rect);
+                        if (!ok || captures.length !== 1)
+                            return false;
+                        const image = captures[0].image;
+                        try {
+                            const region = captures[0].rect;
+                            if (region.x !== x || region.y !== y ||
+                                region.width !== width || region.height !== height)
+                                return false;
+                            image.writeToPNG(path);
+                        } finally {
+                            image.finish();
+                        }
+                    }
+                    return true;
+                })(TARGETS)
+            """
+            success, result = shell.call_sync(
+                "Eval", GLib.Variant("(s)", (script.replace("TARGETS", json.dumps(targets)),)),
+                Gio.DBusCallFlags.NO_AUTO_START, 5000, None,
+            ).unpack()
+            if success and result == "true":
+                return [
+                    ScreenShot(i, g, opaque(cairo.ImageSurface.create_from_png(path)))
+                    for i, (g, path) in enumerate(zip(geometries, paths))
+                ]
+    except (GLib.Error, OSError, cairo.Error):
+        return None
+    return None
 
 
 def surface_from_pixbuf(pixbuf) -> cairo.ImageSurface:

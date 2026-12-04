@@ -18,7 +18,7 @@ gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 from dshot.backend import gdk_backend_override  # noqa: E402
-from dshot.capture import ScreenShot, crop_rects, split_virtual_desktop  # noqa: E402
+from dshot.capture import ScreenShot, cinnamon_wayland_screens, crop_rects, split_virtual_desktop  # noqa: E402
 from dshot.geometry import Rect  # noqa: E402
 from dshot.ocr import OcrJob, clean  # noqa: E402
 from dshot.overlay import PALETTE, CaptureSession, Mark, Tool, compose  # noqa: E402
@@ -126,6 +126,30 @@ class PlatformTests(unittest.TestCase):
         self.assertIsNone(gdk_backend_override({"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "X-Cinnamon"}))
         self.assertIsNone(gdk_backend_override({"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "X-Cinnamon",
                                                 "DISPLAY": ":0", "GDK_BACKEND": "wayland"}))
+
+
+class CinnamonWaylandTests(unittest.TestCase):
+    """Cinnamon 6.6's portal returns only the first monitor; dshot then reads each one itself."""
+
+    def setUp(self):
+        self._desktop = os.environ.get("XDG_CURRENT_DESKTOP")
+
+    def tearDown(self):
+        if self._desktop is None:
+            os.environ.pop("XDG_CURRENT_DESKTOP", None)
+        else:
+            os.environ["XDG_CURRENT_DESKTOP"] = self._desktop
+
+    def test_single_monitor_or_other_desktop_uses_the_portal(self):
+        two = [Rect(0, 0, 1920, 1080), Rect(1920, 0, 1920, 1080)]
+        os.environ["XDG_CURRENT_DESKTOP"] = "X-Cinnamon"
+        self.assertIsNone(cinnamon_wayland_screens(two[:1]))
+        os.environ["XDG_CURRENT_DESKTOP"] = "KDE"
+        self.assertIsNone(cinnamon_wayland_screens(two))
+
+    def test_without_cinnamon_on_the_bus_falls_back_quietly(self):
+        os.environ["XDG_CURRENT_DESKTOP"] = "X-Cinnamon"
+        self.assertIsNone(cinnamon_wayland_screens([Rect(0, 0, 1920, 1080), Rect(1920, 0, 1920, 1080)]))
 
 
 class GeometryTests(unittest.TestCase):
