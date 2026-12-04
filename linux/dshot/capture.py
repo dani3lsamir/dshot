@@ -198,6 +198,7 @@ def portal_screenshot(timeout: float = 60) -> cairo.ImageSurface:
     sender = bus.get_unique_name().lstrip(":").replace(".", "_")
     request_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
     loop = GLib.MainLoop()
+    deadline = time.monotonic() + timeout
     response = None
 
     def receive(_bus, _sender, path, _interface, _signal, parameters):
@@ -221,10 +222,10 @@ def portal_screenshot(timeout: float = 60) -> cairo.ImageSurface:
         reply = bus.call_sync(
             portal, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Screenshot",
             "Screenshot", GLib.Variant("(sa{sv})", ("", options)), GLib.VariantType.new("(o)"),
-            Gio.DBusCallFlags.NONE, 10000, None,
+            Gio.DBusCallFlags.NONE, max(1, int(timeout * 1000)), None,
         )
         request_path, = reply.unpack()
-        timer = GLib.timeout_source_new(max(1, int(timeout * 1000)))
+        timer = GLib.timeout_source_new(max(1, int((deadline - time.monotonic()) * 1000)))
         timer.set_callback(expire)
         timer.attach()
         try:
