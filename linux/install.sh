@@ -141,6 +141,7 @@ Comment=Screenshot, annotation and OCR
 Exec="$LAUNCHER"$LAUNCH_ARGS
 Icon=dshot
 Terminal=false
+StartupNotify=false
 Categories=Utility;Graphics;
 Keywords=screenshot;capture;ocr;
 Actions=Capture;

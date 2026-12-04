@@ -443,6 +443,17 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(pixel(target, 100, 100), (255, 255, 255))  # White border corner.
         session.close()
 
+    def test_wayland_map_event_does_not_request_focus_again(self):
+        session = object.__new__(CaptureSession)
+        session._keyboard_owner = overlay = Mock()
+        session._try_grab = Mock()
+        overlay.get_window.return_value.get_display.return_value.__gtype__ = Mock(name="display type")
+        overlay.get_window.return_value.get_display.return_value.__gtype__.name = "GdkWaylandDisplay"
+        session.on_overlay_mapped(overlay)
+        overlay.present.assert_not_called()
+        overlay.present_with_time.assert_not_called()
+        session._try_grab.assert_not_called()
+
     def test_show_maps_windows_and_takes_the_keyboard(self):
         session = self.make_session()
         session.show()

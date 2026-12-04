@@ -860,13 +860,19 @@ class CaptureSession:
     def activate(self, overlay: OverlayWindow) -> None:
         self._keyboard_owner = overlay
         window = overlay.get_window()
-        if window is not None:
+        if window is None:
+            return
+        if _is_x11(window):
             overlay.present_with_time(_server_time(window))
-        self._try_grab()
+            self._try_grab()
+        else:
+            # Re-presenting a native Wayland window from map-event can make it
+            # remap indefinitely. Request initial focus once, outside that signal.
+            overlay.present()
 
     def on_overlay_mapped(self, overlay: OverlayWindow) -> bool:
-        if overlay is self._keyboard_owner and not self._grabbed:
-            overlay.present_with_time(_server_time(overlay.get_window()))
+        window = overlay.get_window()
+        if window is not None and _is_x11(window) and overlay is self._keyboard_owner:
             self._try_grab()
         return False
 
@@ -877,12 +883,11 @@ class CaptureSession:
         window = overlay.get_window() if overlay is not None else None
         if self._closed or window is None or not window.is_viewable():
             return
-        display = window.get_display()
         # Native Wayland owns focus and already routes input to the fullscreen window.
         # A GDK seat grab can interfere with the compositor's pointer and focus handling.
-        if display.__gtype__.name != "GdkX11Display":
+        if not _is_x11(window):
             return
-        seat = display.get_default_seat()
+        seat = window.get_display().get_default_seat()
         status = seat.grab(window, Gdk.SeatCapabilities.KEYBOARD, False, None, None, None, None)
         self._grabbed = status == Gdk.GrabStatus.SUCCESS
         if not self._grabbed and not self._grab_timer and self._grab_retry < 20:
@@ -941,6 +946,10 @@ class CaptureSession:
         # Let GTK finish delivering events to the closed windows before the session goes away.
         if self.on_finished is not None:
             GLib.idle_add(lambda: (self.on_finished(), False)[1])
+
+
+def _is_x11(window) -> bool:
+    return window.get_display().__gtype__.name == "GdkX11Display"
 
 
 def _server_time(window) -> int:
